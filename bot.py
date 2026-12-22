@@ -1,11 +1,24 @@
 import os
 import json
+import asyncio
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, HTTPException
+import uvicorn
+
 from telegram import Update
 from telegram.ext import Application, TypeHandler
 from google import genai
 
+
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+
+BASE_URL = os.environ["RENDER_EXTERNAL_URL"]
+WEBHOOK_SECRET = os.environ.get(
+    "TELEGRAM_WEBHOOK_SECRET",
+    "jarvis-secret-2026"
+)
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -23,9 +36,14 @@ if os.path.exists(MEMORY_FILE):
 else:
     chat_histories = {}
 
-def save_jarvis_memory():
+
+def save_memory():
     with open(MEMORY_FILE, "w", encoding="utf-8") as f:
         json.dump(chat_histories, f, ensure_ascii=False, indent=2)
+
+
+bot_app = Application.builder().token(TOKEN).build()
+
 
 async def business_update_handler(update, context):
     message = update.business_message
@@ -37,6 +55,7 @@ async def business_update_handler(update, context):
         return
 
     connection_id = message.business_connection_id
+
     if not connection_id:
         return
 
@@ -62,7 +81,8 @@ async def business_update_handler(update, context):
         + message.text
     )
 
-    response = client.models.generate_content(
+    response = await asyncio.to_thread(
+        client.models.generate_content,
         model="gemini-3.5-flash-lite",
         contents=prompt
     )
@@ -75,7 +95,7 @@ async def business_update_handler(update, context):
     ])
 
     chat_histories[chat_key] = history[-10:]
-    save_jarvis_memory()
+    save_memory()
 
     await context.bot.send_message(
         chat_id=message.chat_id,
@@ -83,7 +103,59 @@ async def business_update_handler(update, context):
         business_connection_id=connection_id
     )
 
-app = Application.builder().token(TOKEN).build()
-app.add_handler(TypeHandler(Update, business_update_handler), group=1)
 
-app.run_polling()
+bot_app.add_handler(
+    TypeHandler(Update, business_update_handler),
+    group=1
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await bot_app.initialize()
+    await bot_app.start()
+
+    await bot_app.bot.set_webhook(
+        url=f"{BASE_URL}/telegram",
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=Update.ALL_TYPES
+    )
+
+    yield
+
+    await bot_app.bot.delete_webhook()
+    await bot_app.stop()
+    await bot_app.shutdown()
+
+
+server = FastAPI(lifespan=lifespan)
+
+
+@server.get("/")
+async def home():
+    return {"status": "J.A.R.V.I.S. is running"}
+
+
+@server.post("/telegram")
+async def telegram_webhook(request: Request):
+    secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token"
+    )
+
+    if secret != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403)
+
+    data = await request.json()
+    update = Update.de_json(data, bot_app.bot)
+
+    await bot_app.process_update(update)
+
+    return {"ok": True}
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        server,
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 10000))
+    )
