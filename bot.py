@@ -1,6 +1,8 @@
 import os
 import json
 import asyncio
+import subprocess
+import tempfile
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, HTTPException
@@ -29,7 +31,6 @@ JARVIS_PROMPT = """
 """
 
 MEMORY_FILE = "jarvis_memory.json"
-
 if os.path.exists(MEMORY_FILE):
     with open(MEMORY_FILE, "r", encoding="utf-8") as f:
         chat_histories = json.load(f)
@@ -38,11 +39,17 @@ else:
 
 
 def save_memory():
+    VOICE_DIR = "voices"
+os.makedirs(VOICE_DIR, exist_ok=True)
     with open(MEMORY_FILE, "w", encoding="utf-8") as f:
         json.dump(chat_histories, f, ensure_ascii=False, indent=2)
 
 
 bot_app = Application.builder().token(TOKEN).build()
+async def voice_command(update, context):
+    await update.message.reply_text(
+        "J.A.R.V.I.S.: Голосовой режим пока настраивается."
+    )
 
 
 async def business_update_handler(update, context):
@@ -108,6 +115,7 @@ bot_app.add_handler(
     TypeHandler(Update, business_update_handler),
     group=1
 )
+bot_app.add_handler(CommandHandler("voice", voice_command))
 
 
 @asynccontextmanager
