@@ -1,3 +1,4 @@
-Pain text 
 python-telegram-bot==22.8
 google-genai
+fastapi
+uvicorn
