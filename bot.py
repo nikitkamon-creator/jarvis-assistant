@@ -1,22 +1,21 @@
 import os
 import json
 import asyncio
-import subprocess
-import tempfile
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, HTTPException
 import uvicorn
 
 from telegram import Update
-from telegram.ext import Application, TypeHandler
+from telegram.ext import Application, TypeHandler, CommandHandler
 from google import genai
 
 
+# Настройки
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-
 BASE_URL = os.environ["RENDER_EXTERNAL_URL"]
+
 WEBHOOK_SECRET = os.environ.get(
     "TELEGRAM_WEBHOOK_SECRET",
     "jarvis-secret-2026"
@@ -24,13 +23,18 @@ WEBHOOK_SECRET = os.environ.get(
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
+
+# Личность J.A.R.V.I.S.
 JARVIS_PROMPT = """
 Ты J.A.R.V.I.S., ИИ-ассистент.
 Не выдавай себя за человека.
 Отвечай вежливо, кратко и понятно.
 """
 
+
+# Память
 MEMORY_FILE = "jarvis_memory.json"
+
 if os.path.exists(MEMORY_FILE):
     with open(MEMORY_FILE, "r", encoding="utf-8") as f:
         chat_histories = json.load(f)
@@ -39,20 +43,31 @@ else:
 
 
 def save_memory():
-    VOICE_DIR = "voices"
-os.makedirs(VOICE_DIR, exist_ok=True)
     with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(chat_histories, f, ensure_ascii=False, indent=2)
+        json.dump(
+            chat_histories,
+            f,
+            ensure_ascii=False,
+            indent=2
+        )
 
 
+# Создание приложения Telegram
 bot_app = Application.builder().token(TOKEN).build()
+
+
+# Команда голосового режима
 async def voice_command(update, context):
-    await update.message.reply_text(
-        "J.A.R.V.I.S.: Голосовой режим пока настраивается."
-    )
+
+    if update.message:
+        await update.message.reply_text(
+            "J.A.R.V.I.S.: Голосовой режим пока настраивается."
+        )
 
 
+# Обработка сообщений Telegram Business
 async def business_update_handler(update, context):
+
     message = update.business_message
 
     if not message or not message.text:
@@ -66,7 +81,9 @@ async def business_update_handler(update, context):
     if not connection_id:
         return
 
-    connection = await context.bot.get_business_connection(connection_id)
+    connection = await context.bot.get_business_connection(
+        connection_id
+    )
 
     if not connection.is_enabled:
         return
@@ -78,6 +95,7 @@ async def business_update_handler(update, context):
         return
 
     chat_key = f"{connection_id}:{message.chat_id}"
+
     history = chat_histories.get(chat_key, [])
 
     prompt = (
@@ -102,6 +120,7 @@ async def business_update_handler(update, context):
     ])
 
     chat_histories[chat_key] = history[-10:]
+
     save_memory()
 
     await context.bot.send_message(
@@ -111,15 +130,22 @@ async def business_update_handler(update, context):
     )
 
 
+# Регистрация команд
+bot_app.add_handler(
+    CommandHandler("voice", voice_command)
+)
+
+# Регистрация Business-сообщений
 bot_app.add_handler(
     TypeHandler(Update, business_update_handler),
     group=1
 )
-bot_app.add_handler(CommandHandler("voice", voice_command))
 
 
+# Запуск сервера
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+
     await bot_app.initialize()
     await bot_app.start()
 
@@ -146,6 +172,7 @@ async def home():
 
 @server.post("/telegram")
 async def telegram_webhook(request: Request):
+
     secret = request.headers.get(
         "X-Telegram-Bot-Api-Secret-Token"
     )
@@ -154,6 +181,7 @@ async def telegram_webhook(request: Request):
         raise HTTPException(status_code=403)
 
     data = await request.json()
+
     update = Update.de_json(data, bot_app.bot)
 
     await bot_app.process_update(update)
@@ -161,7 +189,9 @@ async def telegram_webhook(request: Request):
     return {"ok": True}
 
 
+# Запуск приложения
 if __name__ == "__main__":
+
     uvicorn.run(
         server,
         host="0.0.0.0",
