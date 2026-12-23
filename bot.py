@@ -1,6 +1,7 @@
 import os
 import json
 import asyncio
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, HTTPException
@@ -22,21 +23,41 @@ WEBHOOK_SECRET = os.environ.get(
 )
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+# Общая очередь запросов Gemini
+gemini_lock = asyncio.Lock()
+last_gemini_request = 0.0
 async def generate_with_retry(prompt):
-    for attempt in range(4):
-        try:
-           answer = await generate_with_retry(prompt)
+    global last_gemini_request
 
-        except Exception as error:
-            error_text = str(error)
+    async with gemini_lock:
+        for attempt in range(4):
+            try:
+                elapsed = time.monotonic() - last_gemini_request
+                wait_time = 4.2 - elapsed
 
-            if "429" not in error_text and "RESOURCE_EXHAUSTED" not in error_text:
-                raise
+                if wait_time > 0:
+                    await asyncio.sleep(wait_time)
 
-            if attempt == 3:
-                return "Сейчас сервер перегружен. Попробуйте немного позже."
+                last_gemini_request = time.monotonic()
 
-            await asyncio.sleep(25 * (attempt + 1))
+                response = await asyncio.to_thread(
+                    client.models.generate_content,
+                    model="gemini-3.5-flash-lite",
+                    contents=prompt
+                )
+
+                return response.text or "Не удалось подготовить ответ."
+
+            except Exception as error:
+                error_text = str(error)
+
+                if "429" not in error_text and "RESOURCE_EXHAUSTED" not in error_text:
+                    raise
+
+                if attempt == 3:
+                    return "Сейчас сервер перегружен. Попробуйте немного позже."
+
+                await asyncio.sleep(25 * (attempt + 1))
 
 
 # Личность J.A.R.V.I.S.
