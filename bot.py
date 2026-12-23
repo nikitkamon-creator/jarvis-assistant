@@ -22,6 +22,21 @@ WEBHOOK_SECRET = os.environ.get(
 )
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+async def generate_with_retry(prompt):
+    for attempt in range(4):
+        try:
+           answer = await generate_with_retry(prompt)
+
+        except Exception as error:
+            error_text = str(error)
+
+            if "429" not in error_text and "RESOURCE_EXHAUSTED" not in error_text:
+                raise
+
+            if attempt == 3:
+                return "Сейчас сервер перегружен. Попробуйте немного позже."
+
+            await asyncio.sleep(25 * (attempt + 1))
 
 
 # Личность J.A.R.V.I.S.
