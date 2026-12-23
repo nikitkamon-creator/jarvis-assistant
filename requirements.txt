@@ -2,3 +2,4 @@ python-telegram-bot==22.8
 google-genai>=2.33.0
 fastapi
 uvicorn
+vosk==0.3.45
