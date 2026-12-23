@@ -16,6 +16,7 @@ from google import genai
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 BASE_URL = os.environ["RENDER_EXTERNAL_URL"]
+OWNER_ID = 1215781460
 
 WEBHOOK_SECRET = os.environ.get(
     "TELEGRAM_WEBHOOK_SECRET",
@@ -110,7 +111,33 @@ def save_memory():
 # Создание приложения Telegram
 bot_app = Application.builder().token(TOKEN).build()
 
+# Обработка обычных личных сообщений
+async def private_message_handler(update, context):
+    message = update.message
+    if not message or not message.from_user:
+    return
 
+if message.from_user.id != OWNER_ID:
+    return
+
+    if not message or not message.text:
+        return
+
+    if message.chat.type != "private":
+        return
+
+    prompt = (
+        JARVIS_PROMPT
+        + "\nСообщение пользователя:\n"
+        + message.text
+    )
+
+    answer = await generate_with_retry(prompt)
+
+    await message.reply_text(
+        "J.A.R.V.I.S. | Персональный цифровой ассистент\n\n"
+        + answer
+    )
 # Команда голосового режима
 async def voice_command(update, context):
 
@@ -188,6 +215,15 @@ async def business_update_handler(update, context):
 # Регистрация команд
 bot_app.add_handler(
     CommandHandler("voice", voice_command)
+)
+
+# Обычные личные сообщения владельца
+bot_app.add_handler(
+    MessageHandler(
+        filters.TEXT & ~filters.COMMAND,
+        private_message_handler
+    ),
+    group=0
 )
 
 # Регистрация Business-сообщений
