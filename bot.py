@@ -180,7 +180,7 @@ async def business_update_handler(update, context):
 
     await context.bot.send_message(
         chat_id=message.chat_id,
-        text="Ответ подготовлен ИИ-ассистентом:\n\n" + answer,
+        text="J.A.R.V.I.S. | Персональный цифровой ассистент\n\n" + answer
         business_connection_id=connection_id
     )
 
