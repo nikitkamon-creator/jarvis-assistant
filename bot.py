@@ -1,6 +1,5 @@
 import os
 import json
-import time
 import asyncio
 import logging
 import tempfile
@@ -8,6 +7,7 @@ import zipfile
 import urllib.request
 import subprocess
 import wave
+
 from pathlib import Path
 from contextlib import asynccontextmanager
 
@@ -20,10 +20,8 @@ import uvicorn
 from telegram import Update
 from telegram.ext import (
     Application,
-    CommandHandler,
-    MessageHandler,
+    TypeHandler,
     ContextTypes,
-    filters,
 )
 
 from google import genai
@@ -125,7 +123,7 @@ def load_memory():
     return {}
 
 
-def save_memory(memory):
+def save_memory():
     try:
         with open(MEMORY_FILE, "w", encoding="utf-8") as file:
             json.dump(
@@ -154,7 +152,7 @@ def build_prompt(chat_id, user_text):
     return f"""
 Ты — J.A.R.V.I.S., персональный цифровой ассистент.
 
-Твои правила:
+Правила:
 - Отвечай на русском языке, если пользователь не попросил другой язык.
 - Будь вежливым, спокойным и полезным.
 - Не выдавай себя за человека.
@@ -188,7 +186,7 @@ async def get_ai_answer(chat_id, user_text):
 
     memory[str(chat_id)] = history[-20:]
 
-    save_memory(memory)
+    save_memory()
 
     return answer
 
@@ -244,8 +242,6 @@ def load_vosk_sync():
 
         archive_path.unlink(missing_ok=True)
 
-    logger.info("Opening Vosk model")
-
     vosk_model = Model(str(VOSK_MODEL_PATH))
 
     logger.info("Vosk model loaded successfully")
@@ -262,56 +258,54 @@ def recognize_voice_sync(audio_path):
 
     wav_path = audio_path + ".wav"
 
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-i", audio_path,
-            "-ar", "16000",
-            "-ac", "1",
-            "-f", "wav",
-            wav_path,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-        timeout=90,
-    )
-
-    logger.info("Audio converted to WAV")
-
-    result_text = ""
-
-    with wave.open(wav_path, "rb") as audio:
-        recognizer = KaldiRecognizer(
-            model,
-            audio.getframerate(),
-        )
-
-        recognizer.SetWords(False)
-
-        while True:
-            data = audio.readframes(4000)
-
-            if not data:
-                break
-
-            recognizer.AcceptWaveform(data)
-
-        result = json.loads(
-            recognizer.FinalResult()
-        )
-
-        result_text = result.get("text", "")
-
     try:
-        os.remove(wav_path)
-    except OSError:
-        pass
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i", audio_path,
+                "-ar", "16000",
+                "-ac", "1",
+                "-f", "wav",
+                wav_path,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=90,
+        )
 
-    logger.info("Voice recognition completed")
+        result_text = ""
 
-    return result_text.strip()
+        with wave.open(wav_path, "rb") as audio:
+            recognizer = KaldiRecognizer(
+                model,
+                audio.getframerate(),
+            )
+
+            recognizer.SetWords(False)
+
+            while True:
+                data = audio.readframes(4000)
+
+                if not data:
+                    break
+
+                recognizer.AcceptWaveform(data)
+
+            result = json.loads(
+                recognizer.FinalResult()
+            )
+
+            result_text = result.get("text", "")
+
+        logger.info("Voice recognition completed")
+
+        return result_text.strip()
+
+    finally:
+        if os.path.exists(wav_path):
+            os.remove(wav_path)
 
 
 # =========================
@@ -358,8 +352,6 @@ def load_piper_sync():
             PIPER_CONFIG_PATH,
         )
 
-    logger.info("Opening Piper voice")
-
     piper_voice = PiperVoice.load(
         str(PIPER_MODEL_PATH)
     )
@@ -382,41 +374,47 @@ def synthesize_speech_sync(text):
     wav_path = wav_file.name
     wav_file.close()
 
-    with wave.open(wav_path, "wb") as output:
-        voice.synthesize_wav(
-            text[:1500],
-            output,
-        )
-
-    logger.info("Piper synthesis completed")
-
     ogg_path = wav_path.replace(".wav", ".ogg")
 
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    try:
+        with wave.open(wav_path, "wb") as output:
+            voice.synthesize_wav(
+                text[:1500],
+                output,
+            )
 
-    logger.info("Converting WAV to OGG OPUS")
+        logger.info("Piper synthesis completed")
 
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-i", wav_path,
-            "-c:a", "libopus",
-            "-b:a", "32k",
-            "-vbr", "on",
-            ogg_path,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-        timeout=90,
-    )
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
 
-    os.remove(wav_path)
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i", wav_path,
+                "-c:a", "libopus",
+                "-b:a", "32k",
+                "-vbr", "on",
+                ogg_path,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=90,
+        )
 
-    logger.info("OGG OPUS conversion completed")
+        logger.info("OGG OPUS conversion completed")
 
-    return ogg_path
+        return ogg_path
+
+    except Exception:
+        if os.path.exists(ogg_path):
+            os.remove(ogg_path)
+        raise
+
+    finally:
+        if os.path.exists(wav_path):
+            os.remove(wav_path)
 
 
 # =========================
@@ -424,8 +422,6 @@ def synthesize_speech_sync(text):
 # =========================
 
 async def send_text(bot, chat_id, text, connection_id=None):
-    text = f"{SIGNATURE}\n\n{text}"
-
     kwargs = {}
 
     if connection_id:
@@ -433,7 +429,7 @@ async def send_text(bot, chat_id, text, connection_id=None):
 
     await bot.send_message(
         chat_id=chat_id,
-        text=text[:4000],
+        text=f"{SIGNATURE}\n\n{text}"[:4000],
         **kwargs,
     )
 
@@ -461,10 +457,8 @@ async def send_audio(
         logger.info("Voice message sent successfully")
 
     finally:
-        try:
+        if os.path.exists(audio_path):
             os.remove(audio_path)
-        except OSError:
-            pass
 
 
 # =========================
@@ -476,14 +470,18 @@ async def process_voice(
     context,
     connection_id=None,
 ):
-    message = update.effective_message
+    message = (
+        update.business_message
+        if connection_id
+        else update.message
+    )
 
     if not message or not message.voice:
         return
 
     chat_id = message.chat_id
-
     audio_path = None
+    generated_audio = None
 
     try:
         logger.info("Voice processing started")
@@ -526,22 +524,17 @@ async def process_voice(
             await send_text(
                 context.bot,
                 chat_id,
-                "Не удалось распознать речь. Попробуйте записать сообщение ещё раз.",
+                "Не удалось распознать речь. Попробуйте ещё раз.",
                 connection_id,
             )
             return
 
-        logger.info(
-            "Recognized text length: %s",
-            len(recognized_text),
-        )
+        logger.info("Voice recognized successfully")
 
         answer = await get_ai_answer(
             chat_id,
             recognized_text,
         )
-
-        logger.info("AI answer generated")
 
         async with piper_lock:
             generated_audio = await asyncio.wait_for(
@@ -552,8 +545,6 @@ async def process_voice(
                 timeout=180,
             )
 
-        logger.info("Audio generation finished")
-
         await send_audio(
             context.bot,
             chat_id,
@@ -561,10 +552,12 @@ async def process_voice(
             connection_id,
         )
 
+        generated_audio = None
+
         logger.info("Voice processing completed")
 
     except asyncio.TimeoutError:
-        logger.error("Voice processing timeout")
+        logger.exception("Voice processing timeout")
 
         await send_text(
             context.bot,
@@ -579,87 +572,71 @@ async def process_voice(
         await send_text(
             context.bot,
             chat_id,
-            "Не удалось обработать голосовое сообщение. Проверьте соединение и попробуйте ещё раз.",
+            "Не удалось обработать голосовое сообщение. Попробуйте ещё раз.",
             connection_id,
         )
 
     finally:
-        if audio_path:
-            try:
-                os.remove(audio_path)
-            except OSError:
-                pass
+        for path in (audio_path, generated_audio):
+            if path and os.path.exists(path):
+                os.remove(path)
 
 
 # =========================
-# КОМАНДА /VOICE
+# ОБРАБОТКА ЛИЧНЫХ СООБЩЕНИЙ
 # =========================
 
-async def voice_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
+async def handle_private_message(
+    update,
+    context,
 ):
-    if update.effective_user.id != OWNER_ID:
-        return
-
-    await update.effective_message.reply_text(
-        f"{SIGNATURE}\n\nГолосовой режим активен. Отправьте мне голосовое сообщение."
-    )
-
-
-# =========================
-# ЛИЧНЫЕ СООБЩЕНИЯ
-# =========================
-
-async def private_message_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    message = update.effective_message
+    message = update.message
 
     if not message:
         return
 
-    user = update.effective_user
+    user = message.from_user
 
     if not user or user.id != OWNER_ID:
         return
 
-    # Business-сообщения обрабатываются отдельно
-    if message.business_connection_id:
-        return
-
     if message.voice:
+        logger.info("Private voice message detected")
+
         await process_voice(
             update,
             context,
         )
         return
 
-    if not message.text:
-        return
+    if message.text:
+        logger.info("Private text message detected")
 
-    logger.info("Private text message received")
+        if message.text.startswith("/voice"):
+            await message.reply_text(
+                f"{SIGNATURE}\n\nГолосовой режим активен. Отправьте голосовое сообщение."
+            )
+            return
 
-    answer = await get_ai_answer(
-        message.chat_id,
-        message.text,
-    )
+        answer = await get_ai_answer(
+            message.chat_id,
+            message.text,
+        )
 
-    await send_text(
-        context.bot,
-        message.chat_id,
-        answer,
-    )
+        await send_text(
+            context.bot,
+            message.chat_id,
+            answer,
+        )
 
 
 # =========================
-# TELEGRAM BUSINESS
+# ОБРАБОТКА BUSINESS
 # =========================
 
-async def business_update_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
+async def handle_business_message(
+    update,
+    context,
 ):
     message = update.business_message
 
@@ -672,16 +649,19 @@ async def business_update_handler(
     if not message.business_connection_id:
         return
 
-    if message.from_user and message.from_user.is_bot:
-        return
+    if message.from_user:
+        if message.from_user.id == OWNER_ID:
+            return
+
+        if message.from_user.is_bot:
+            return
 
     connection_id = message.business_connection_id
-
     chat_id = message.chat_id
 
-    logger.info("Business message received")
-
     if message.voice:
+        logger.info("Business voice message detected")
+
         await process_voice(
             update,
             context,
@@ -689,20 +669,53 @@ async def business_update_handler(
         )
         return
 
-    if not message.text:
-        return
+    if message.text:
+        logger.info("Business text message detected")
 
-    answer = await get_ai_answer(
-        chat_id,
-        message.text,
-    )
+        answer = await get_ai_answer(
+            chat_id,
+            message.text,
+        )
 
-    await send_text(
-        context.bot,
-        chat_id,
-        answer,
-        connection_id,
-    )
+        await send_text(
+            context.bot,
+            chat_id,
+            answer,
+            connection_id,
+        )
+
+
+# =========================
+# ЕДИНЫЙ МАРШРУТИЗАТОР
+# =========================
+
+async def update_router(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    try:
+        if update.business_message:
+            logger.info("Update type: BUSINESS")
+
+            await handle_business_message(
+                update,
+                context,
+            )
+            return
+
+        if update.message:
+            logger.info("Update type: PRIVATE")
+
+            await handle_private_message(
+                update,
+                context,
+            )
+            return
+
+        logger.info("Ignored update without supported message")
+
+    except Exception:
+        logger.exception("Update router error")
 
 
 # =========================
@@ -716,34 +729,10 @@ bot_app = (
 )
 
 bot_app.add_handler(
-    CommandHandler(
-        "voice",
-        voice_command,
+    TypeHandler(
+        Update,
+        update_router,
     )
-)
-
-bot_app.add_handler(
-    MessageHandler(
-        filters.TEXT & ~filters.COMMAND,
-        private_message_handler,
-    ),
-    group=0,
-)
-
-bot_app.add_handler(
-    MessageHandler(
-        filters.VOICE,
-        private_message_handler,
-    ),
-    group=0,
-)
-
-bot_app.add_handler(
-    MessageHandler(
-        filters.ALL,
-        business_update_handler,
-    ),
-    group=1,
 )
 
 
@@ -827,15 +816,13 @@ async def telegram_webhook(request: Request):
         logger.exception("Webhook processing error")
 
         return JSONResponse(
-            {
-                "ok": False,
-            },
+            {"ok": False},
             status_code=500,
         )
 
 
 # =========================
-# ЗАПУСК СЕРВЕРА
+# ЗАПУСК
 # =========================
 
 if __name__ == "__main__":
