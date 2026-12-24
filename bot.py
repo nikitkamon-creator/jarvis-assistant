@@ -24,7 +24,7 @@ from google import genai
 
 =========================
 
-TELEGRAM_BOT_TOKEN = os.getenv(“TELEGRAM_BOT_TOKEN”)
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv(“GEMINI_API_KEY”)
 BASE_URL = os.getenv(“RENDER_EXTERNAL_URL”, “”).rstrip(”/”)
 WEBHOOK_SECRET = os.getenv(“TELEGRAM_WEBHOOK_SECRET”, “”)
