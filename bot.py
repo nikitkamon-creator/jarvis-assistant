@@ -1,66 +1,327 @@
 import os
 import json
-import asyncio
 import time
+import asyncio
 import logging
+import tempfile
 import zipfile
 import urllib.request
 import subprocess
-import tempfile
 import wave
-
 from pathlib import Path
 from contextlib import asynccontextmanager
 
 import imageio_ffmpeg
 
 from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import JSONResponse
 import uvicorn
 
 from telegram import Update
 from telegram.ext import (
     Application,
-    TypeHandler,
     CommandHandler,
     MessageHandler,
-    filters
+    ContextTypes,
+    filters,
 )
 
 from google import genai
 from vosk import Model, KaldiRecognizer
-from piper import PiperVoice
+from piper_tts import PiperVoice
 
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# =========================
+# НАСТРОЙКИ
+# =========================
 
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-BASE_URL = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
+BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
 
 OWNER_ID = 1215781460
 
-WEBHOOK_SECRET = os.environ.get(
-    "TELEGRAM_WEBHOOK_SECRET",
-    "jarvis-secret-2026"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+SIGNATURE = "J.A.R.V.I.S. | Персональный цифровой ассистент"
+
+MEMORY_FILE = "jarvis_memory.json"
+
+if not TELEGRAM_BOT_TOKEN:
+    raise RuntimeError("TELEGRAM_BOT_TOKEN is missing")
+
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY is missing")
+
+if not BASE_URL:
+    raise RuntimeError("RENDER_EXTERNAL_URL is missing")
+
+
+# =========================
+# ЛОГИ
+# =========================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+logger = logging.getLogger("JARVIS")
 
-gemini_lock = asyncio.Lock()
-last_gemini_request = 0.0
 
-MODEL_URL = (
+# =========================
+# GEMINI
+# =========================
+
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
+
+async def generate_with_retry(prompt, attempts=3):
+    for attempt in range(attempts):
+        try:
+            logger.info("Gemini request started")
+
+            response = await asyncio.to_thread(
+                gemini_client.models.generate_content,
+                model=GEMINI_MODEL,
+                contents=prompt,
+            )
+
+            answer = response.text
+
+            if not answer:
+                return "Не удалось сформировать ответ."
+
+            logger.info("Gemini response received")
+
+            return answer.strip()
+
+        except Exception:
+            logger.exception(
+                "Gemini error, attempt %s",
+                attempt + 1,
+            )
+
+            if attempt + 1 < attempts:
+                await asyncio.sleep(2 * (attempt + 1))
+
+    return "Сейчас не удалось получить ответ от Gemini. Попробуйте позже."
+
+
+# =========================
+# ПАМЯТЬ
+# =========================
+
+def load_memory():
+    try:
+        if os.path.exists(MEMORY_FILE):
+            with open(MEMORY_FILE, "r", encoding="utf-8") as file:
+                return json.load(file)
+    except Exception:
+        logger.exception("Memory loading error")
+
+    return {}
+
+
+def save_memory(memory):
+    try:
+        with open(MEMORY_FILE, "w", encoding="utf-8") as file:
+            json.dump(
+                memory,
+                file,
+                ensure_ascii=False,
+                indent=2,
+            )
+    except Exception:
+        logger.exception("Memory saving error")
+
+
+memory = load_memory()
+
+
+def build_prompt(chat_id, user_text):
+    history = memory.get(str(chat_id), [])
+
+    history_text = ""
+
+    for item in history[-10:]:
+        history_text += (
+            f"{item['role']}: {item['text']}\n"
+        )
+
+    return f"""
+Ты — J.A.R.V.I.S., персональный цифровой ассистент.
+
+Твои правила:
+- Отвечай на русском языке, если пользователь не попросил другой язык.
+- Будь вежливым, спокойным и полезным.
+- Не выдавай себя за человека.
+- Не утверждай, что выполняешь действия, которые не выполнял.
+- Отвечай понятно и по существу.
+
+История разговора:
+{history_text}
+
+Сообщение пользователя:
+{user_text}
+"""
+
+
+async def get_ai_answer(chat_id, user_text):
+    prompt = build_prompt(chat_id, user_text)
+
+    answer = await generate_with_retry(prompt)
+
+    history = memory.get(str(chat_id), [])
+
+    history.append({
+        "role": "Пользователь",
+        "text": user_text,
+    })
+
+    history.append({
+        "role": "J.A.R.V.I.S.",
+        "text": answer,
+    })
+
+    memory[str(chat_id)] = history[-20:]
+
+    save_memory(memory)
+
+    return answer
+
+
+# =========================
+# VOSK
+# =========================
+
+VOSK_MODEL_URL = (
     "https://alphacephei.com/vosk/models/"
     "vosk-model-small-ru-0.22.zip"
 )
 
-MODEL_DIR = Path("/tmp/vosk-model-small-ru-0.22")
+VOSK_MODEL_PATH = Path(
+    "/tmp/vosk-model-small-ru-0.22"
+)
+
+vosk_model = None
+vosk_lock = asyncio.Lock()
+
+
+def download_file(url, destination):
+    logger.info("Downloading file: %s", destination)
+
+    urllib.request.urlretrieve(
+        url,
+        str(destination),
+    )
+
+    logger.info("Download completed: %s", destination)
+
+
+def load_vosk_sync():
+    global vosk_model
+
+    if vosk_model is not None:
+        return vosk_model
+
+    logger.info("Vosk loading started")
+
+    if not VOSK_MODEL_PATH.exists():
+        archive_path = Path("/tmp/vosk-model.zip")
+
+        download_file(
+            VOSK_MODEL_URL,
+            archive_path,
+        )
+
+        logger.info("Extracting Vosk model")
+
+        with zipfile.ZipFile(archive_path, "r") as archive:
+            archive.extractall("/tmp")
+
+        archive_path.unlink(missing_ok=True)
+
+    logger.info("Opening Vosk model")
+
+    vosk_model = Model(str(VOSK_MODEL_PATH))
+
+    logger.info("Vosk model loaded successfully")
+
+    return vosk_model
+
+
+def recognize_voice_sync(audio_path):
+    logger.info("Voice recognition started")
+
+    model = load_vosk_sync()
+
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+
+    wav_path = audio_path + ".wav"
+
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-i", audio_path,
+            "-ar", "16000",
+            "-ac", "1",
+            "-f", "wav",
+            wav_path,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+        timeout=90,
+    )
+
+    logger.info("Audio converted to WAV")
+
+    result_text = ""
+
+    with wave.open(wav_path, "rb") as audio:
+        recognizer = KaldiRecognizer(
+            model,
+            audio.getframerate(),
+        )
+
+        recognizer.SetWords(False)
+
+        while True:
+            data = audio.readframes(4000)
+
+            if not data:
+                break
+
+            recognizer.AcceptWaveform(data)
+
+        result = json.loads(
+            recognizer.FinalResult()
+        )
+
+        result_text = result.get("text", "")
+
+    try:
+        os.remove(wav_path)
+    except OSError:
+        pass
+
+    logger.info("Voice recognition completed")
+
+    return result_text.strip()
+
+
+# =========================
+# PIPER
+# =========================
 
 PIPER_MODEL_URL = (
-    "https://huggingface.co/rhasspy/piper-voices/resolve/main/"
-    "ru/ru_RU/ruslan/medium/ru_RU-ruslan-medium.onnx"
+    "https://huggingface.co/rhasspy/piper-voices/"
+    "resolve/main/ru/ru_RU/ruslan/medium/"
+    "ru_RU-ruslan-medium.onnx"
 )
 
 PIPER_CONFIG_URL = PIPER_MODEL_URL + ".json"
@@ -69,385 +330,337 @@ PIPER_MODEL_PATH = Path(
     "/tmp/ru_RU-ruslan-medium.onnx"
 )
 
-vosk_model = None
+PIPER_CONFIG_PATH = Path(
+    "/tmp/ru_RU-ruslan-medium.onnx.json"
+)
+
 piper_voice = None
-
 piper_lock = asyncio.Lock()
-model_lock = asyncio.Lock()
-
-MEMORY_FILE = "jarvis_memory.json"
 
 
-try:
-    with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-        chat_histories = json.load(f)
-except (FileNotFoundError, json.JSONDecodeError, OSError):
-    chat_histories = {}
-
-
-def save_memory():
-    try:
-        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(
-                chat_histories,
-                f,
-                ensure_ascii=False,
-                indent=2
-            )
-    except OSError:
-        logger.exception("Memory save error")
-
-
-JARVIS_PROMPT = """
-Ты J.A.R.V.I.S. — высокотехнологичный ИИ-ассистент,
-вдохновлённый помощником Тони Старка из Iron Man.
-
-Будь спокойным, уверенным, интеллигентным и вежливым.
-Используй лёгкую иронию, если это уместно.
-Отвечай на языке собеседника.
-Не выдумывай факты.
-Не выдавай себя за человека.
-Всегда помни, что ты ИИ-ассистент.
-"""
-
-
-async def generate_with_retry(prompt):
-    global last_gemini_request
-
-    async with gemini_lock:
-        for attempt in range(4):
-            try:
-                elapsed = time.monotonic() - last_gemini_request
-                wait_time = 4.2 - elapsed
-
-                if wait_time > 0:
-                    await asyncio.sleep(wait_time)
-
-                last_gemini_request = time.monotonic()
-
-                response = await asyncio.to_thread(
-                    client.models.generate_content,
-                    model="gemini-3.5-flash-lite",
-                    contents=prompt
-                )
-
-                return (
-                    response.text
-                    or "Не удалось подготовить ответ."
-                )
-
-            except Exception as error:
-                error_text = str(error)
-
-                limited = (
-                    "429" in error_text
-                    or "RESOURCE_EXHAUSTED" in error_text
-                    or "503" in error_text
-                    or "UNAVAILABLE" in error_text
-                )
-
-                if not limited:
-                    logger.exception("Gemini error")
-                    return (
-                        "Произошла ошибка при подготовке ответа."
-                    )
-
-                if attempt == 3:
-                    return (
-                        "Сейчас сервер перегружен. "
-                        "Попробуйте позже."
-                    )
-
-                await asyncio.sleep(15 * (attempt + 1))
-
-
-def extract_model(zip_path):
-    with zipfile.ZipFile(zip_path, "r") as archive:
-        archive.extractall("/tmp")
-
-
-async def load_vosk_model():
-    global vosk_model
-
-    async with model_lock:
-        if vosk_model is not None:
-            return vosk_model
-
-        if not MODEL_DIR.exists():
-            logger.info("Downloading Russian Vosk model...")
-
-            zip_path = "/tmp/vosk-model.zip"
-
-            await asyncio.to_thread(
-                urllib.request.urlretrieve,
-                MODEL_URL,
-                zip_path
-            )
-
-            logger.info("Extracting Vosk model...")
-
-            await asyncio.to_thread(
-                extract_model,
-                zip_path
-            )
-
-            os.remove(zip_path)
-
-        logger.info("Loading Vosk model...")
-
-        vosk_model = await asyncio.to_thread(
-            Model,
-            str(MODEL_DIR)
-        )
-
-        logger.info("Vosk model loaded")
-
-        return vosk_model
-
-
-async def load_piper_voice():
+def load_piper_sync():
     global piper_voice
 
-    async with piper_lock:
-        if piper_voice is not None:
-            return piper_voice
-
-        if not PIPER_MODEL_PATH.exists():
-            logger.info("Downloading Piper voice model...")
-
-            await asyncio.to_thread(
-                urllib.request.urlretrieve,
-                PIPER_MODEL_URL,
-                str(PIPER_MODEL_PATH)
-            )
-
-        config_path = Path(
-            str(PIPER_MODEL_PATH) + ".json"
-        )
-
-        if not config_path.exists():
-            logger.info("Downloading Piper voice config...")
-
-            await asyncio.to_thread(
-                urllib.request.urlretrieve,
-                PIPER_CONFIG_URL,
-                str(config_path)
-            )
-
-        logger.info("Loading Piper voice...")
-
-        piper_voice = await asyncio.to_thread(
-            PiperVoice.load,
-            str(PIPER_MODEL_PATH)
-        )
-
-        logger.info("Piper voice loaded")
-
+    if piper_voice is not None:
         return piper_voice
 
+    logger.info("Piper loading started")
 
-async def recognize_voice(file_path):
-    model = await load_vosk_model()
+    if not PIPER_MODEL_PATH.exists():
+        download_file(
+            PIPER_MODEL_URL,
+            PIPER_MODEL_PATH,
+        )
+
+    if not PIPER_CONFIG_PATH.exists():
+        download_file(
+            PIPER_CONFIG_URL,
+            PIPER_CONFIG_PATH,
+        )
+
+    logger.info("Opening Piper voice")
+
+    piper_voice = PiperVoice.load(
+        str(PIPER_MODEL_PATH)
+    )
+
+    logger.info("Piper voice loaded successfully")
+
+    return piper_voice
+
+
+def synthesize_speech_sync(text):
+    logger.info("Speech synthesis started")
+
+    voice = load_piper_sync()
+
+    wav_file = tempfile.NamedTemporaryFile(
+        suffix=".wav",
+        delete=False,
+    )
+
+    wav_path = wav_file.name
+    wav_file.close()
+
+    with wave.open(wav_path, "wb") as output:
+        voice.synthesize_wav(
+            text[:1500],
+            output,
+        )
+
+    logger.info("Piper synthesis completed")
+
+    ogg_path = wav_path.replace(".wav", ".ogg")
 
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
 
-    wav_path = file_path + ".wav"
+    logger.info("Converting WAV to OGG OPUS")
 
-    process = await asyncio.create_subprocess_exec(
-        ffmpeg,
-        "-y",
-        "-i", file_path,
-        "-ac", "1",
-        "-ar", "16000",
-        "-f", "wav",
-        wav_path,
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-i", wav_path,
+            "-c:a", "libopus",
+            "-b:a", "32k",
+            "-vbr", "on",
+            ogg_path,
+        ],
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
+        stderr=subprocess.DEVNULL,
+        check=True,
+        timeout=90,
     )
 
-    result = await process.wait()
+    os.remove(wav_path)
 
-    if result != 0:
-        raise RuntimeError("Audio conversion failed")
+    logger.info("OGG OPUS conversion completed")
 
-    def transcribe():
-        with wave.open(wav_path, "rb") as audio:
-            recognizer = KaldiRecognizer(
-                model,
-                audio.getframerate()
+    return ogg_path
+
+
+# =========================
+# ОТПРАВКА СООБЩЕНИЙ
+# =========================
+
+async def send_text(bot, chat_id, text, connection_id=None):
+    text = f"{SIGNATURE}\n\n{text}"
+
+    kwargs = {}
+
+    if connection_id:
+        kwargs["business_connection_id"] = connection_id
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=text[:4000],
+        **kwargs,
+    )
+
+
+async def send_audio(
+    bot,
+    chat_id,
+    audio_path,
+    connection_id=None,
+):
+    kwargs = {}
+
+    if connection_id:
+        kwargs["business_connection_id"] = connection_id
+
+    try:
+        with open(audio_path, "rb") as audio:
+            await bot.send_voice(
+                chat_id=chat_id,
+                voice=audio,
+                caption=SIGNATURE,
+                **kwargs,
             )
 
-            while True:
-                data = audio.readframes(4000)
+        logger.info("Voice message sent successfully")
 
-                if not data:
-                    break
-
-                recognizer.AcceptWaveform(data)
-
-            return json.loads(
-                recognizer.FinalResult()
-            ).get("text", "")
-
-    try:
-        return await asyncio.to_thread(transcribe)
     finally:
-        if os.path.exists(wav_path):
-            os.remove(wav_path)
-
-
-async def synthesize_speech(text):
-    voice = await load_piper_voice()
-
-    with tempfile.NamedTemporaryFile(
-        suffix=".wav",
-        delete=False
-    ) as temp:
-        audio_path = temp.name
-
-    def synthesize():
-        with wave.open(audio_path, "wb") as wav_file:
-            voice.synthesize_wav(text, wav_file)
-
-    try:
-        await asyncio.to_thread(synthesize)
-        return audio_path
-
-    except Exception:
-        if os.path.exists(audio_path):
+        try:
             os.remove(audio_path)
-        raise
+        except OSError:
+            pass
 
+
+# =========================
+# ГОЛОСОВЫЕ СООБЩЕНИЯ
+# =========================
 
 async def process_voice(
-    message,
+    update,
     context,
-    business_connection_id=None
+    connection_id=None,
 ):
-    if not message.voice:
+    message = update.effective_message
+
+    if not message or not message.voice:
         return
 
-    async def send_text(text):
-        await context.bot.send_message(
-            chat_id=message.chat_id,
-            text=text,
-            business_connection_id=business_connection_id
-        )
+    chat_id = message.chat_id
 
-    if message.voice.file_size > 15 * 1024 * 1024:
-        await send_text("Голосовое сообщение слишком большое.")
-        return
-
-    await send_text("Сэр, анализирую голосовое сообщение...")
-
-    file_path = None
     audio_path = None
-    answer_sent = False
 
     try:
+        logger.info("Voice processing started")
+
+        await send_text(
+            context.bot,
+            chat_id,
+            "Сэр, анализирую голосовое сообщение...",
+            connection_id,
+        )
+
         telegram_file = await context.bot.get_file(
             message.voice.file_id
         )
 
-        with tempfile.NamedTemporaryFile(
+        audio_temp = tempfile.NamedTemporaryFile(
             suffix=".ogg",
-            delete=False
-        ) as temp:
-            file_path = temp.name
+            delete=False,
+        )
 
-        await telegram_file.download_to_drive(file_path)
+        audio_path = audio_temp.name
+        audio_temp.close()
 
-        recognized_text = await recognize_voice(file_path)
+        await telegram_file.download_to_drive(
+            custom_path=audio_path
+        )
 
-        if not recognized_text.strip():
+        logger.info("Telegram audio downloaded")
+
+        async with vosk_lock:
+            recognized_text = await asyncio.wait_for(
+                asyncio.to_thread(
+                    recognize_voice_sync,
+                    audio_path,
+                ),
+                timeout=180,
+            )
+
+        if not recognized_text:
             await send_text(
-                "Не удалось распознать речь. Попробуйте ещё раз."
+                context.bot,
+                chat_id,
+                "Не удалось распознать речь. Попробуйте записать сообщение ещё раз.",
+                connection_id,
             )
             return
 
-        prompt = (
-            JARVIS_PROMPT
-            + "\nПользователь сказал:\n"
-            + recognized_text
+        logger.info(
+            "Recognized text length: %s",
+            len(recognized_text),
         )
 
-        answer = await generate_with_retry(prompt)
+        answer = await get_ai_answer(
+            chat_id,
+            recognized_text,
+        )
 
-        audio_path = await synthesize_speech(answer)
+        logger.info("AI answer generated")
 
-        with open(audio_path, "rb") as audio:
-            await context.bot.send_voice(
-                chat_id=message.chat_id,
-                voice=audio,
-                business_connection_id=business_connection_id
+        async with piper_lock:
+            generated_audio = await asyncio.wait_for(
+                asyncio.to_thread(
+                    synthesize_speech_sync,
+                    answer,
+                ),
+                timeout=180,
             )
 
-        answer_sent = True
+        logger.info("Audio generation finished")
+
+        await send_audio(
+            context.bot,
+            chat_id,
+            generated_audio,
+            connection_id,
+        )
+
+        logger.info("Voice processing completed")
+
+    except asyncio.TimeoutError:
+        logger.error("Voice processing timeout")
+
+        await send_text(
+            context.bot,
+            chat_id,
+            "Обработка заняла слишком много времени. Попробуйте короткое сообщение.",
+            connection_id,
+        )
 
     except Exception:
-        logger.exception("Voice processing error")
+        logger.exception("Voice processing failed")
 
-        if not answer_sent:
-            try:
-                await send_text(
-                    "Не удалось обработать голосовое сообщение. "
-                    "Попробуйте позже."
-                )
-            except Exception:
-                logger.exception("Could not send voice error message")
+        await send_text(
+            context.bot,
+            chat_id,
+            "Не удалось обработать голосовое сообщение. Проверьте соединение и попробуйте ещё раз.",
+            connection_id,
+        )
 
     finally:
-        if file_path and os.path.exists(file_path):
-            os.remove(file_path)
+        if audio_path:
+            try:
+                os.remove(audio_path)
+            except OSError:
+                pass
 
-        if audio_path and os.path.exists(audio_path):
-            os.remove(audio_path)
 
+# =========================
+# КОМАНДА /VOICE
+# =========================
 
-async def private_message_handler(update, context):
-    message = update.message
-
-    if not message or not message.from_user:
+async def voice_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    if update.effective_user.id != OWNER_ID:
         return
 
-    if message.from_user.id != OWNER_ID:
+    await update.effective_message.reply_text(
+        f"{SIGNATURE}\n\nГолосовой режим активен. Отправьте мне голосовое сообщение."
+    )
+
+
+# =========================
+# ЛИЧНЫЕ СООБЩЕНИЯ
+# =========================
+
+async def private_message_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    message = update.effective_message
+
+    if not message:
+        return
+
+    user = update.effective_user
+
+    if not user or user.id != OWNER_ID:
+        return
+
+    # Business-сообщения обрабатываются отдельно
+    if message.business_connection_id:
         return
 
     if message.voice:
-        await process_voice(message, context)
+        await process_voice(
+            update,
+            context,
+        )
         return
 
     if not message.text:
         return
 
-    prompt = (
-        JARVIS_PROMPT
-        + "\nСообщение пользователя:\n"
-        + message.text
+    logger.info("Private text message received")
+
+    answer = await get_ai_answer(
+        message.chat_id,
+        message.text,
     )
 
-    answer = await generate_with_retry(prompt)
-
-    await message.reply_text(
-        "J.A.R.V.I.S. | Персональный цифровой ассистент\n\n"
-        + answer
-    )
-
-
-async def voice_command(update, context):
-    if not update.effective_user:
-        return
-
-    if update.effective_user.id != OWNER_ID:
-        return
-
-    await update.message.reply_text(
-        "J.A.R.V.I.S.: Голосовой режим активен. "
-        "Отправьте мне голосовое сообщение."
+    await send_text(
+        context.bot,
+        message.chat_id,
+        answer,
     )
 
 
-async def business_update_handler(update, context):
+# =========================
+# TELEGRAM BUSINESS
+# =========================
+
+async def business_update_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
     message = update.business_message
 
     if not message:
@@ -456,154 +669,182 @@ async def business_update_handler(update, context):
     if message.chat.type != "private":
         return
 
+    if not message.business_connection_id:
+        return
+
+    if message.from_user and message.from_user.is_bot:
+        return
+
     connection_id = message.business_connection_id
 
-    if not connection_id:
-        return
+    chat_id = message.chat_id
 
-    connection = await context.bot.get_business_connection(
-        connection_id
-    )
-
-    if not connection.is_enabled:
-        return
-
-    if not connection.rights or not connection.rights.can_reply:
-        return
-
-    if (
-        message.from_user
-        and message.from_user.id == connection.user.id
-    ):
-        return
+    logger.info("Business message received")
 
     if message.voice:
         await process_voice(
-            message,
+            update,
             context,
-            connection_id
+            connection_id,
         )
         return
 
     if not message.text:
         return
 
-    chat_key = f"{connection_id}:{message.chat_id}"
-
-    history = chat_histories.get(chat_key, [])
-
-    prompt = (
-        JARVIS_PROMPT
-        + "\nИстория разговора:\n"
-        + "\n".join(f"{r}: {t}" for r, t in history)
-        + "\nНовое сообщение:\n"
-        + message.text
+    answer = await get_ai_answer(
+        chat_id,
+        message.text,
     )
 
-    answer = await generate_with_retry(prompt)
-
-    history.extend([
-        ["Собеседник", message.text],
-        ["J.A.R.V.I.S.", answer]
-    ])
-
-    chat_histories[chat_key] = history[-10:]
-
-    save_memory()
-
-    await context.bot.send_message(
-        chat_id=message.chat_id,
-        text=(
-            "J.A.R.V.I.S. | Персональный цифровой ассистент\n\n"
-            + answer
-        ),
-        business_connection_id=connection_id
+    await send_text(
+        context.bot,
+        chat_id,
+        answer,
+        connection_id,
     )
 
 
-bot_app = Application.builder().token(TOKEN).build()
+# =========================
+# TELEGRAM APPLICATION
+# =========================
 
+bot_app = (
+    Application.builder()
+    .token(TELEGRAM_BOT_TOKEN)
+    .build()
+)
 
 bot_app.add_handler(
-    CommandHandler("voice", voice_command)
+    CommandHandler(
+        "voice",
+        voice_command,
+    )
 )
 
 bot_app.add_handler(
     MessageHandler(
         filters.TEXT & ~filters.COMMAND,
-        private_message_handler
+        private_message_handler,
     ),
-    group=0
+    group=0,
 )
 
 bot_app.add_handler(
     MessageHandler(
         filters.VOICE,
-        private_message_handler
+        private_message_handler,
     ),
-    group=0
+    group=0,
 )
 
 bot_app.add_handler(
-    TypeHandler(Update, business_update_handler),
-    group=1
+    MessageHandler(
+        filters.ALL,
+        business_update_handler,
+    ),
+    group=1,
 )
 
 
+# =========================
+# FASTAPI WEBHOOK
+# =========================
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logger.info("Starting J.A.R.V.I.S.")
+
     await bot_app.initialize()
     await bot_app.start()
 
+    webhook_url = BASE_URL + "/telegram"
+
     await bot_app.bot.set_webhook(
-        url=f"{BASE_URL}/telegram",
-        secret_token=WEBHOOK_SECRET,
-        allowed_updates=Update.ALL_TYPES
+        url=webhook_url,
+        secret_token=WEBHOOK_SECRET or None,
+        allowed_updates=[
+            "message",
+            "business_message",
+            "business_connection",
+        ],
     )
 
+    logger.info("Telegram webhook configured")
     logger.info("J.A.R.V.I.S. started")
 
     yield
 
+    logger.info("Stopping J.A.R.V.I.S.")
+
     await bot_app.bot.delete_webhook()
+
     await bot_app.stop()
     await bot_app.shutdown()
 
 
-server = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    lifespan=lifespan,
+)
 
 
-@server.get("/")
+@app.get("/")
 async def home():
     return {
-        "status": "J.A.R.V.I.S. is running"
+        "status": "online",
+        "assistant": "J.A.R.V.I.S.",
     }
 
 
-@server.post("/telegram")
+@app.post("/telegram")
 async def telegram_webhook(request: Request):
-    secret = request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token"
-    )
+    if WEBHOOK_SECRET:
+        received_secret = request.headers.get(
+            "X-Telegram-Bot-Api-Secret-Token"
+        )
 
-    if secret != WEBHOOK_SECRET:
-        raise HTTPException(status_code=403)
+        if received_secret != WEBHOOK_SECRET:
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid webhook secret",
+            )
 
-    data = await request.json()
+    try:
+        data = await request.json()
 
-    update = Update.de_json(
-        data,
-        bot_app.bot
-    )
+        update = Update.de_json(
+            data,
+            bot_app.bot,
+        )
 
-    await bot_app.process_update(update)
+        await bot_app.process_update(update)
 
-    return {"ok": True}
+        return JSONResponse({
+            "ok": True,
+        })
 
+    except Exception:
+        logger.exception("Webhook processing error")
+
+        return JSONResponse(
+            {
+                "ok": False,
+            },
+            status_code=500,
+        )
+
+
+# =========================
+# ЗАПУСК СЕРВЕРА
+# =========================
 
 if __name__ == "__main__":
+    port = int(
+        os.environ.get("PORT", 10000)
+    )
+
     uvicorn.run(
-        server,
+        app,
         host="0.0.0.0",
-        port=int(os.environ.get("PORT", 10000))
+        port=port,
     )
