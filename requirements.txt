@@ -8,3 +8,4 @@ piper-tts>=1.9.0
 httpx
 ddgs
 psycopg[binary]>=3.2
+pypdf>=5.0
