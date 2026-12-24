@@ -55,8 +55,18 @@ MODEL_URL = (
 )
 
 MODEL_DIR = Path("/tmp/vosk-model-small-ru-0.22")
+PIPER_MODEL_URL = (
+    "https://huggingface.co/rhasspy/piper-voices/resolve/main/"
+    "ru/ru_RU/ruslan/medium/ru_RU-ruslan-medium.onnx"
+)
+
+PIPER_CONFIG_URL = PIPER_MODEL_URL + ".json"
+
+PIPER_MODEL_PATH = Path("/tmp/ru_RU-ruslan-medium.onnx")
 
 vosk_model = None
+piper_voice = None
+piper_lock = asyncio.Lock()
 model_lock = asyncio.Lock()
 
 MEMORY_FILE = "jarvis_memory.json"
@@ -174,7 +184,43 @@ async def load_vosk_model():
 
         return vosk_model
 
+async def load_piper_voice():
+    global piper_voice
 
+    async with piper_lock:
+        if piper_voice is not None:
+            return piper_voice
+
+        if not PIPER_MODEL_PATH.exists():
+            logger.info("Downloading Piper voice model...")
+
+            await asyncio.to_thread(
+                urllib.request.urlretrieve,
+                PIPER_MODEL_URL,
+                str(PIPER_MODEL_PATH)
+            )
+
+        config_path = Path(str(PIPER_MODEL_PATH) + ".json")
+
+        if not config_path.exists():
+            logger.info("Downloading Piper voice config...")
+
+            await asyncio.to_thread(
+                urllib.request.urlretrieve,
+                PIPER_CONFIG_URL,
+                str(config_path)
+            )
+
+        logger.info("Loading Piper voice...")
+
+        piper_voice = await asyncio.to_thread(
+            PiperVoice.load,
+            str(PIPER_MODEL_PATH)
+        )
+
+        logger.info("Piper voice loaded")
+
+        return piper_voice
 def extract_model(zip_path):
     with zipfile.ZipFile(zip_path, "r") as archive:
         archive.extractall("/tmp")
@@ -229,7 +275,38 @@ async def recognize_voice(file_path):
         if os.path.exists(wav_path):
             os.remove(wav_path)
 
+async def synthesize_speech(text):
+    voice = await load_piper_voice()
 
+    with tempfile.NamedTemporaryFile(
+        suffix=".wav",
+        delete=False
+    ) as temp:
+        audio_path = temp.name
+
+    
+    async def synthesize_speech(text):
+    voice = await load_piper_voice()
+
+    with tempfile.NamedTemporaryFile(
+        suffix=".wav",
+        delete=False
+    ) as temp:
+        audio_path = temp.name
+
+    def synthesize():
+        with wave.open(audio_path, "wb") as wav_file:
+            voice.synthesize_wav(text, wav_file)
+
+    try:
+        await asyncio.to_thread(synthesize)
+        return audio_path
+    except Exception:
+        if os.path.exists(audio_path):
+            os.remove(audio_path)
+        raise
+
+    
 async def process_voice(message, context, business_connection_id=None):
     if not message.voice:
         return
@@ -271,10 +348,17 @@ async def process_voice(message, context, business_connection_id=None):
 
         answer = await generate_with_retry(prompt)
 
-        await message.reply_text(
-            "J.A.R.V.I.S. | Персональный цифровой ассистент\n\n"
-            + answer
+                # Текстовый ответ не отправляем — только голосовой.
         )
+        audio_path = await synthesize_speech(answer)
+
+        try:
+            with open(audio_path, "rb") as audio:
+                await message.reply_voice(voice=audio)
+        finally:
+            if os.path.exists(audio_path):
+                os.remove(audio_path)
+        
 
     except Exception:
         logger.exception("Voice processing error")
