@@ -2,16 +2,13 @@ import os
 import asyncio
 import logging
 import re
+import time
 from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, Request, HTTPException
 import uvicorn
 from telegram import Update
-from telegram.ext import (
-    Application,
-    TypeHandler,
-    ContextTypes,
-)
+from telegram.ext import Application, TypeHandler, ContextTypes
 from google import genai
 # =========================
 # НАСТРОЙКИ
@@ -23,12 +20,9 @@ WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
 OWNER_ID = 1215781460
 MODEL_NAME = "gemini-3.5-flash-lite"
 SIGNATURE = "J.A.R.V.I.S. | Персональный цифровой ассистент"
-WEATHER_GEOCODING_URL = (
-    "https://geocoding-api.open-meteo.com/v1/search"
-)
-WEATHER_API_URL = (
-    "https://api.open-meteo.com/v1/forecast"
-)
+GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
+WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
+CACHE_SECONDS = 600
 # =========================
 # ЛОГИ
 # =========================
@@ -72,7 +66,7 @@ async def ask_gemini(user_text: str) -> str:
             answer = getattr(response, "text", None)
             if answer and answer.strip():
                 return answer.strip()
-            return "Не удалось сформировать ответ. Попробуйте ещё раз."
+            return "Не удалось сформировать ответ."
         except Exception:
             logger.exception(
                 "Gemini request failed, attempt %s",
@@ -80,34 +74,29 @@ async def ask_gemini(user_text: str) -> str:
             )
             if attempt < 2:
                 await asyncio.sleep(3 * (attempt + 1))
-    return "Сейчас я не могу получить ответ от AI. Попробуйте немного позже."
+    return "Сейчас AI временно недоступен. Попробуйте позже."
 # =========================
-# ОПРЕДЕЛЕНИЕ ПОГОДНЫХ ЗАПРОСОВ
+# ГОРОДА
 # =========================
-WEATHER_KEYWORDS = (
-    "погод",
-    "температур",
-    "дожд",
-    "снег",
-    "ветер",
-    "прогноз погоды",
-    "осадки"
-)
 CITY_FORMS = {
     "минске": "Минск",
     "минска": "Минск",
-    "москве": "Москва",
-    "москвы": "Москва",
+    "могилёве": "Могилёв",
+    "могилеве": "Могилёв",
+    "могилёва": "Могилёв",
+    "могилева": "Могилёв",
     "варшаве": "Варшава",
     "варшавы": "Варшава",
-    "лондоне": "Лондон",
-    "лондона": "Лондон",
+    "москве": "Москва",
+    "москвы": "Москва",
+    "брюсселе": "Брюссель",
+    "брюсселя": "Брюссель",
     "берлине": "Берлин",
     "берлина": "Берлин",
     "париже": "Париж",
     "парижа": "Париж",
-    "брюсселе": "Брюссель",
-    "брюсселя": "Брюссель",
+    "лондоне": "Лондон",
+    "лондона": "Лондон",
     "киеве": "Киев",
     "киевa": "Киев",
     "риме": "Рим",
@@ -115,8 +104,15 @@ CITY_FORMS = {
     "стамбуле": "Стамбул",
     "стамбула": "Стамбул",
     "нью-йорке": "Нью-Йорк",
-    "нью-йорка": "Нью-Йорк"
 }
+WEATHER_KEYWORDS = (
+    "погод",
+    "температур",
+    "дожд",
+    "снег",
+    "ветер",
+    "осадки",
+)
 def is_weather_request(text: str) -> bool:
     lowered = text.lower()
     return any(
@@ -125,14 +121,14 @@ def is_weather_request(text: str) -> bool:
     )
 def extract_city(text: str):
     lowered = text.lower().strip()
-    # Сначала проверяем известные формы городов
     for form, city in CITY_FORMS.items():
-        if re.search(
-            r"(?<!\w)" + re.escape(form) + r"(?!\w)",
-            lowered
-        ):
+        pattern = (
+            r"(?<!\w)"
+            + re.escape(form)
+            + r"(?!\w)"
+        )
+        if re.search(pattern, lowered):
             return city
-    # Ищем конструкцию: погода в Минске
     match = re.search(
         r"\b(?:в|для|по)\s+"
         r"([a-zа-яё][a-zа-яё\- ]{1,40})",
@@ -145,12 +141,15 @@ def extract_city(text: str):
             r"\s+(?:сегодня|завтра|сейчас|послезавтра)\b",
             city
         )[0]
-        city = city.strip(" .,!?")
-        if city:
-            return city
+        return city.strip(" .,!?")
     return None
 # =========================
-# ПОГОДА
+# КЭШ И ОЧЕРЕДЬ ПОГОДЫ
+# =========================
+weather_cache = {}
+weather_lock = asyncio.Lock()
+# =========================
+# ОПИСАНИЕ ПОГОДЫ
 # =========================
 def weather_description(code: int) -> str:
     descriptions = {
@@ -174,111 +173,146 @@ def weather_description(code: int) -> str:
         82: "Сильный ливень",
         95: "Гроза",
         96: "Гроза с градом",
-        99: "Сильная гроза с градом"
+        99: "Сильная гроза с градом",
     }
-    return descriptions.get(
-        code,
-        "Переменная погода"
-    )
-async def get_weather(city: str) -> str:
-    timeout = httpx.Timeout(20.0)
-    async with httpx.AsyncClient(
-        timeout=timeout
-    ) as http:
-        # Получаем координаты города
-        geo_response = await http.get(
-            WEATHER_GEOCODING_URL,
-            params={
-                "name": city,
-                "count": 1,
-                "language": "ru",
-                "format": "json"
-            }
-        )
-        geo_response.raise_for_status()
-        geo_data = geo_response.json()
-        results = geo_data.get("results", [])
-        if not results:
-            return (
-                f"Не удалось найти город «{city}». "
-                "Проверьте название и попробуйте ещё раз."
+    return descriptions.get(code, "Переменная погода")
+# =========================
+# HTTP-ЗАПРОС С ПОВТОРАМИ
+# =========================
+async def request_json(http, url, params):
+    for attempt in range(4):
+        try:
+            response = await http.get(
+                url,
+                params=params
             )
-        location = results[0]
-        latitude = location["latitude"]
-        longitude = location["longitude"]
-        city_name = location.get("name", city)
-        country = location.get("country", "")
-        # Получаем погоду и прогноз
-        weather_response = await http.get(
-            WEATHER_API_URL,
-            params={
-                "latitude": latitude,
-                "longitude": longitude,
-                "current": (
-                    "temperature_2m,"
-                    "apparent_temperature,"
-                    "relative_humidity_2m,"
-                    "precipitation,"
-                    "weather_code,"
-                    "wind_speed_10m"
-                ),
-                "daily": (
-                    "weather_code,"
-                    "temperature_2m_max,"
-                    "temperature_2m_min,"
-                    "precipitation_probability_max"
-                ),
-                "timezone": "auto",
-                "forecast_days": 2
-            }
-        )
-        weather_response.raise_for_status()
-        data = weather_response.json()
-        current = data.get("current", {})
-        daily = data.get("daily", {})
-        current_temp = current.get("temperature_2m")
-        feels_like = current.get("apparent_temperature")
-        humidity = current.get("relative_humidity_2m")
-        precipitation = current.get("precipitation")
-        wind = current.get("wind_speed_10m")
-        code = current.get("weather_code")
-        if current_temp is None:
-            return "Не удалось получить текущую погоду."
+            if response.status_code == 429:
+                if attempt < 3:
+                    delay = 3 * (2 ** attempt)
+                    logger.warning(
+                        "Weather API rate limited. Waiting %s seconds",
+                        delay
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise RuntimeError(
+                    "Погодный сервис временно ограничил запросы."
+                )
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError:
+            raise
+        except httpx.RequestError:
+            if attempt < 3:
+                await asyncio.sleep(2 * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError("Не удалось получить данные.")
+# =========================
+# ПОЛУЧЕНИЕ ПОГОДЫ
+# =========================
+async def get_weather(city: str) -> str:
+    cache_key = city.lower()
+    async with weather_lock:
+        cached = weather_cache.get(cache_key)
+        if cached:
+            saved_time, saved_result = cached
+            if time.monotonic() - saved_time < CACHE_SECONDS:
+                logger.info("Weather cache hit")
+                return saved_result
+        timeout = httpx.Timeout(25.0)
+        async with httpx.AsyncClient(
+            timeout=timeout
+        ) as http:
+            geo_data = await request_json(
+                http,
+                GEOCODING_URL,
+                {
+                    "name": city,
+                    "count": 1,
+                    "language": "ru",
+                    "format": "json",
+                }
+            )
+            results = geo_data.get("results", [])
+            if not results:
+                return (
+                    f"Не удалось найти город «{city}». "
+                    "Проверьте название."
+                )
+            location = results[0]
+            latitude = location["latitude"]
+            longitude = location["longitude"]
+            city_name = location.get("name", city)
+            country = location.get("country", "")
+            weather_data = await request_json(
+                http,
+                WEATHER_URL,
+                {
+                    "latitude": latitude,
+                    "longitude": longitude,
+                    "current": (
+                        "temperature_2m,"
+                        "apparent_temperature,"
+                        "relative_humidity_2m,"
+                        "precipitation,"
+                        "weather_code,"
+                        "wind_speed_10m"
+                    ),
+                    "daily": (
+                        "weather_code,"
+                        "temperature_2m_max,"
+                        "temperature_2m_min,"
+                        "precipitation_probability_max"
+                    ),
+                    "timezone": "auto",
+                    "forecast_days": 2,
+                }
+            )
+        current = weather_data.get("current", {})
+        daily = weather_data.get("daily", {})
+        temperature = current.get("temperature_2m")
+        if temperature is None:
+            raise RuntimeError("Нет данных о температуре.")
         description = weather_description(
-            int(code)
+            int(current.get("weather_code", 0))
         )
         result = [
-            f"🌍 Погода в городе: {city_name}, {country}",
+            f"🌍 Погода: {city_name}, {country}",
             "",
             f"🌤️ Сейчас: {description}",
-            f"🌡️ Температура: {current_temp} °C",
-            f"🤔 Ощущается как: {feels_like} °C",
-            f"💧 Влажность: {humidity}%",
-            f"🌧️ Осадки: {precipitation} мм",
-            f"💨 Ветер: {wind} км/ч",
+            f"🌡️ Температура: {temperature} °C",
+            f"🤔 Ощущается как: {current.get('apparent_temperature')} °C",
+            f"💧 Влажность: {current.get('relative_humidity_2m')}%",
+            f"🌧️ Осадки: {current.get('precipitation')} мм",
+            f"💨 Ветер: {current.get('wind_speed_10m')} км/ч",
             "",
-            "📅 ПРОГНОЗ НА ЗАВТРА"
+            "📅 ПРОГНОЗ НА ЗАВТРА",
         ]
-        if daily.get("time") and len(daily["time"]) > 1:
+        if len(daily.get("time", [])) > 1:
             tomorrow_code = daily["weather_code"][1]
-            tomorrow_description = weather_description(
-                int(tomorrow_code)
-            )
-            tomorrow_min = daily["temperature_2m_min"][1]
-            tomorrow_max = daily["temperature_2m_max"][1]
-            tomorrow_rain = daily[
-                "precipitation_probability_max"
-            ][1]
             result.extend([
-                f"🌤️ {tomorrow_description}",
-                f"🌡️ Температура: {tomorrow_min}...{tomorrow_max} °C",
-                f"🌧️ Вероятность осадков: {tomorrow_rain}%"
+                weather_description(int(tomorrow_code)),
+                (
+                    f"🌡️ Температура: "
+                    f"{daily['temperature_2m_min'][1]}..."
+                    f"{daily['temperature_2m_max'][1]} °C"
+                ),
+                (
+                    f"🌧️ Вероятность осадков: "
+                    f"{daily['precipitation_probability_max'][1]}%"
+                ),
             ])
         result.extend([
             "",
-            "Источник: Open-Meteo"
+            "Источник: Open-Meteo",
         ])
-        return "\n".join(result)
+        answer = "\n".join(result)
+        weather_cache[cache_key] = (
+            time.monotonic(),
+            answer
+        )
+        return answer
 # =========================
 # ОТПРАВКА ТЕКСТА
 # =========================
@@ -309,27 +343,27 @@ async def send_text(
 # ОБЩАЯ ОБРАБОТКА ТЕКСТА
 # =========================
 async def process_text(
-    user_text: str,
+    user_text,
     context,
-    chat_id: int,
+    chat_id,
     business_connection_id=None
 ):
-    # Если запрос связан с погодой
     if is_weather_request(user_text):
         city = extract_city(user_text)
         if not city:
             answer = (
-                "Укажите город, для которого нужна погода. "
-                "Например: «Какая погода в Минске?»"
+                "Укажите город. Например: "
+                "«Какая погода в Минске?»"
             )
         else:
             try:
-                logger.info("Weather request: city=%s", city)
+                logger.info("Weather request started")
                 answer = await get_weather(city)
             except Exception:
                 logger.exception("Weather request failed")
                 answer = (
-                    "Не удалось получить данные о погоде. "
+                    "Погодный сервис временно недоступен "
+                    "или ограничил запросы. "
                     "Попробуйте немного позже."
                 )
     else:
@@ -341,7 +375,7 @@ async def process_text(
         business_connection_id=business_connection_id
     )
 # =========================
-# ОБРАБОТКА СООБЩЕНИЙ
+# ОБРАБОТКА TELEGRAM
 # =========================
 processed_updates = set()
 async def update_router(
@@ -350,7 +384,6 @@ async def update_router(
 ):
     try:
         if update.update_id in processed_updates:
-            logger.info("Duplicate update ignored")
             return
         processed_updates.add(update.update_id)
         if len(processed_updates) > 5000:
@@ -359,11 +392,6 @@ async def update_router(
         # ЛИЧНЫЙ ЧАТ
         if update.message:
             message = update.message
-            logger.info(
-                "PRIVATE UPDATE: text=%s voice=%s",
-                bool(message.text),
-                bool(message.voice)
-            )
             if not message.from_user:
                 return
             if message.from_user.id != OWNER_ID:
@@ -371,8 +399,7 @@ async def update_router(
             if not message.text:
                 if message.voice:
                     await message.reply_text(
-                        "Сейчас я работаю в текстовом режиме. "
-                        "Отправьте обычное текстовое сообщение."
+                        "Сейчас я работаю в текстовом режиме."
                     )
                 return
             user_text = message.text.strip()
@@ -382,7 +409,7 @@ async def update_router(
                 await send_text(
                     context,
                     message.chat_id,
-                    "Связь установлена. Я готов принимать текстовые команды."
+                    "Связь установлена. Все системы работают."
                 )
                 return
             await process_text(
@@ -394,11 +421,6 @@ async def update_router(
         # TELEGRAM BUSINESS
         if update.business_message:
             message = update.business_message
-            logger.info(
-                "BUSINESS UPDATE: text=%s voice=%s",
-                bool(message.text),
-                bool(message.voice)
-            )
             connection_id = message.business_connection_id
             if not connection_id:
                 return
@@ -416,7 +438,6 @@ async def update_router(
                 business_connection_id=connection_id
             )
             return
-        logger.info("Unsupported update ignored")
     except Exception:
         logger.exception("Update processing failed")
 # =========================
@@ -438,20 +459,18 @@ async def lifespan(app: FastAPI):
     logger.info("Starting J.A.R.V.I.S.")
     await bot_app.initialize()
     await bot_app.start()
-    webhook_url = f"{BASE_URL}/telegram"
     await bot_app.bot.set_webhook(
-        url=webhook_url,
+        url=f"{BASE_URL}/telegram",
         allowed_updates=[
             "message",
             "business_message",
-            "business_connection"
+            "business_connection",
         ],
         secret_token=WEBHOOK_SECRET if WEBHOOK_SECRET else None,
         drop_pending_updates=False
     )
     logger.info("Telegram webhook configured")
     yield
-    logger.info("Stopping J.A.R.V.I.S.")
     await bot_app.stop()
     await bot_app.shutdown()
 app = FastAPI(lifespan=lifespan)
@@ -461,7 +480,7 @@ async def home():
         "status": "online",
         "assistant": "J.A.R.V.I.S.",
         "mode": "text",
-        "weather": "enabled"
+        "weather": "enabled",
     }
 @app.post("/telegram")
 async def telegram_webhook(request: Request):
