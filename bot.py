@@ -34,10 +34,15 @@ MET_USER_AGENT = (
     "https://github.com/nikitkamon-creator/jarvis-support"
 )
 CACHE_SECONDS = 10800
+# DuckDuckGo намеренно не включён.
 SEARCH_BACKENDS = (
-    "google,brave,bing,mojeek,yahoo"
+    "google",
+    "brave",
+    "bing",
+    "mojeek",
+    "yahoo",
 )
-SEARCH_TIMEOUT = 18
+SEARCH_TIMEOUT = 28
 # ==================================================
 # ЛОГИ
 # ==================================================
@@ -60,7 +65,9 @@ if not BASE_URL:
 # ==================================================
 # GEMINI
 # ==================================================
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = genai.Client(
+    api_key=GEMINI_API_KEY
+)
 async def gemini_request(prompt: str) -> str:
     response = await asyncio.wait_for(
         asyncio.to_thread(
@@ -79,18 +86,46 @@ async def gemini_request(prompt: str) -> str:
 # ==================================================
 def search_web_sync(query: str):
     """
-    Поиск через несколько поисковых источников.
+    Проверяет поисковые источники по очереди.
     DuckDuckGo не используется.
+    Если один источник не отвечает,
+    пробуем следующий.
     """
-    with DDGS(timeout=8) as ddgs:
-        results = ddgs.text(
-            query,
-            region="wt-wt",
-            safesearch="moderate",
-            max_results=6,
-            backend=SEARCH_BACKENDS
-        )
-    return results or []
+    for backend in SEARCH_BACKENDS:
+        try:
+            logger.info(
+                "Trying search backend: %s",
+                backend
+            )
+            ddgs = DDGS(
+                timeout=5
+            )
+            results = ddgs.text(
+                query,
+                region="wt-wt",
+                safesearch="moderate",
+                max_results=6,
+                backend=backend
+            )
+            if results:
+                logger.info(
+                    "Search successful: %s",
+                    backend
+                )
+                return results
+            logger.warning(
+                "No results from backend: %s",
+                backend
+            )
+        except Exception:
+            logger.exception(
+                "Search backend failed: %s",
+                backend
+            )
+    logger.warning(
+        "All search backends failed"
+    )
+    return []
 async def search_web(query: str):
     return await asyncio.wait_for(
         asyncio.to_thread(
@@ -101,10 +136,22 @@ async def search_web(query: str):
     )
 def format_search_results(results):
     formatted = []
-    for index, item in enumerate(results, start=1):
-        title = item.get("title", "Без названия")
-        description = item.get("body", "")
-        url = item.get("href", "")
+    for index, item in enumerate(
+        results,
+        start=1
+    ):
+        title = item.get(
+            "title",
+            "Без названия"
+        )
+        description = item.get(
+            "body",
+            ""
+        )
+        url = item.get(
+            "href",
+            ""
+        )
         if not url:
             continue
         formatted.append(
@@ -114,7 +161,7 @@ def format_search_results(results):
         )
     return "\n\n".join(formatted)
 # ==================================================
-# РЕШЕНИЕ GEMINI: НУЖЕН ЛИ ПОИСК
+# JSON GEMINI
 # ==================================================
 def extract_json(text: str):
     text = text.strip()
@@ -133,11 +180,13 @@ def extract_json(text: str):
     end = text.rfind("}")
     if start == -1 or end == -1 or end <= start:
         raise ValueError("JSON не найден")
-    return json.loads(text[start:end + 1])
+    return json.loads(
+        text[start:end + 1]
+    )
+# ==================================================
+# ЗАПАСНОЙ ОТВЕТ GEMINI
+# ==================================================
 async def gemini_fallback(user_text: str) -> str:
-    """
-    Ответ Gemini, если интернет-поиск недоступен.
-    """
     prompt = f"""
 Ты — J.A.R.V.I.S., персональный цифровой ассистент.
 Пользователь задал вопрос:
@@ -199,14 +248,19 @@ async def ask_gemini(user_text: str) -> str:
             )
             if not decision_text:
                 return "Не удалось сформировать ответ."
-            decision = extract_json(decision_text)
+            decision = extract_json(
+                decision_text
+            )
             needs_search = decision.get(
                 "needs_search",
                 False
             )
             # Поиск не нужен
             if not needs_search:
-                answer = decision.get("answer", "")
+                answer = decision.get(
+                    "answer",
+                    ""
+                )
                 if answer:
                     return answer.strip()
                 return "Не удалось сформировать ответ."
@@ -214,16 +268,27 @@ async def ask_gemini(user_text: str) -> str:
             query = decision.get(
                 "search_query",
                 ""
-            ).strip()
+            )
+            if not isinstance(query, str):
+                return await gemini_fallback(
+                    user_text
+                )
+            query = query.strip()
             if not query:
-                return await gemini_fallback(user_text)
-            logger.info("Internet search started")
+                return await gemini_fallback(
+                    user_text
+                )
+            logger.info(
+                "Internet search started"
+            )
             # Выполняем поиск
             try:
-                results = await search_web(query)
+                results = await search_web(
+                    query
+                )
             except Exception:
                 logger.exception(
-                    "All search backends failed"
+                    "Internet search failed"
                 )
                 fallback = await gemini_fallback(
                     user_text
@@ -235,12 +300,17 @@ async def ask_gemini(user_text: str) -> str:
                     "Не удалось сформировать ответ."
                 )
             if not results:
+                logger.warning(
+                    "Search returned no results"
+                )
                 fallback = await gemini_fallback(
                     user_text
                 )
                 if fallback:
                     return fallback
-                return "Поиск не нашёл подходящих результатов."
+                return (
+                    "Поиск не нашёл подходящих результатов."
+                )
             search_information = format_search_results(
                 results
             )
@@ -285,7 +355,9 @@ async def ask_gemini(user_text: str) -> str:
             )
             if final_answer:
                 return final_answer
-            return "Не удалось обработать результаты поиска."
+            return (
+                "Не удалось обработать результаты поиска."
+            )
         except json.JSONDecodeError:
             logger.warning(
                 "Gemini returned invalid JSON"
@@ -310,7 +382,10 @@ async def ask_gemini(user_text: str) -> str:
                 await asyncio.sleep(
                     3 * (attempt + 1)
                 )
-    return "Сейчас AI временно недоступен. Попробуйте позже."
+    return (
+        "Сейчас AI временно недоступен. "
+        "Попробуйте позже."
+    )
 # ==================================================
 # ГОРОДА
 # ==================================================
@@ -363,7 +438,10 @@ def extract_city(text: str):
             + re.escape(form)
             + r"(?!\w)"
         )
-        if re.search(pattern, lowered):
+        if re.search(
+            pattern,
+            lowered
+        ):
             return city
     match = re.search(
         r"\b(?:в|для|по)\s+"
@@ -461,13 +539,22 @@ async def find_city(http, city):
             "format": "json",
         }
     )
-    results = data.get("results", [])
+    results = data.get(
+        "results",
+        []
+    )
     if not results:
         return None
     location = results[0]
     return {
-        "name": location.get("name", city),
-        "country": location.get("country", ""),
+        "name": location.get(
+            "name",
+            city
+        ),
+        "country": location.get(
+            "country",
+            ""
+        ),
         "latitude": round(
             float(location["latitude"]),
             4
@@ -481,7 +568,10 @@ async def find_city(http, city):
 # ПОЛУЧЕНИЕ ПРОГНОЗА MET NORWAY
 # ==================================================
 def get_forecast_details(item):
-    data = item.get("data", {})
+    data = item.get(
+        "data",
+        {}
+    )
     instant = (
         data.get("instant", {})
         .get("details", {})
@@ -492,18 +582,38 @@ def get_forecast_details(item):
         or data.get("next_12_hours")
         or {}
     )
-    summary = next_period.get("summary", {})
-    period_details = next_period.get("details", {})
-    return instant, summary, period_details
+    summary = next_period.get(
+        "summary",
+        {}
+    )
+    period_details = next_period.get(
+        "details",
+        {}
+    )
+    return (
+        instant,
+        summary,
+        period_details
+    )
 def format_forecast_item(item):
     instant, summary, period_details = (
         get_forecast_details(item)
     )
-    temperature = instant.get("air_temperature")
-    feels_like = instant.get("apparent_air_temperature")
-    humidity = instant.get("relative_humidity")
-    wind = instant.get("wind_speed")
-    symbol = summary.get("symbol_code")
+    temperature = instant.get(
+        "air_temperature"
+    )
+    feels_like = instant.get(
+        "apparent_air_temperature"
+    )
+    humidity = instant.get(
+        "relative_humidity"
+    )
+    wind = instant.get(
+        "wind_speed"
+    )
+    symbol = summary.get(
+        "symbol_code"
+    )
     result = []
     result.append(
         weather_description(symbol)
@@ -542,16 +652,22 @@ def format_forecast_item(item):
 async def get_weather(city: str) -> str:
     cache_key = city.lower()
     async with weather_lock:
-        cached = weather_cache.get(cache_key)
+        cached = weather_cache.get(
+            cache_key
+        )
         if cached:
             saved_time, saved_result = cached
             if (
                 time.monotonic() - saved_time
                 < CACHE_SECONDS
             ):
-                logger.info("Weather cache hit")
+                logger.info(
+                    "Weather cache hit"
+                )
                 return saved_result
-        timeout = httpx.Timeout(25.0)
+        timeout = httpx.Timeout(
+            25.0
+        )
         async with httpx.AsyncClient(
             timeout=timeout
         ) as http:
@@ -587,12 +703,17 @@ async def get_weather(city: str) -> str:
             raise RuntimeError(
                 "MET Norway не вернул прогноз."
             )
-        now = datetime.now(timezone.utc)
+        now = datetime.now(
+            timezone.utc
+        )
         current_item = None
         tomorrow_item = None
         for item in timeseries:
             item_time = datetime.fromisoformat(
-                item["time"].replace("Z", "+00:00")
+                item["time"].replace(
+                    "Z",
+                    "+00:00"
+                )
             )
             if (
                 current_item is None
@@ -619,20 +740,26 @@ async def get_weather(city: str) -> str:
             "🌤️ БЛИЖАЙШИЙ ПРОГНОЗ",
         ]
         result.extend(
-            format_forecast_item(current_item)
+            format_forecast_item(
+                current_item
+            )
         )
         result.extend([
             "",
             "📅 ПРОГНОЗ ПРИМЕРНО ЧЕРЕЗ 24 ЧАСА",
         ])
         result.extend(
-            format_forecast_item(tomorrow_item)
+            format_forecast_item(
+                tomorrow_item
+            )
         )
         result.extend([
             "",
             "Источник: MET Norway",
         ])
-        answer = "\n".join(result)
+        answer = "\n".join(
+            result
+        )
         weather_cache[cache_key] = (
             time.monotonic(),
             answer
@@ -647,10 +774,16 @@ async def send_text(
     text: str,
     business_connection_id=None
 ):
-    full_text = f"{SIGNATURE}\n\n{text}"
+    full_text = (
+        f"{SIGNATURE}\n\n{text}"
+    )
     parts = [
         full_text[i:i + 4000]
-        for i in range(0, len(full_text), 4000)
+        for i in range(
+            0,
+            len(full_text),
+            4000
+        )
     ]
     for part in parts:
         if business_connection_id:
@@ -674,7 +807,9 @@ async def process_text(
     business_connection_id=None
 ):
     if is_weather_request(user_text):
-        city = extract_city(user_text)
+        city = extract_city(
+            user_text
+        )
         if not city:
             answer = (
                 "Укажите город. Например: "
@@ -682,8 +817,12 @@ async def process_text(
             )
         else:
             try:
-                logger.info("Weather request started")
-                answer = await get_weather(city)
+                logger.info(
+                    "Weather request started"
+                )
+                answer = await get_weather(
+                    city
+                )
             except Exception:
                 logger.exception(
                     "Weather request failed"
@@ -693,7 +832,9 @@ async def process_text(
                     "Попробуйте немного позже."
                 )
     else:
-        answer = await ask_gemini(user_text)
+        answer = await ask_gemini(
+            user_text
+        )
     await send_text(
         context,
         chat_id,
@@ -711,10 +852,14 @@ async def update_router(
     try:
         if update.update_id in processed_updates:
             return
-        processed_updates.add(update.update_id)
+        processed_updates.add(
+            update.update_id
+        )
         if len(processed_updates) > 5000:
             processed_updates.clear()
-            processed_updates.add(update.update_id)
+            processed_updates.add(
+                update.update_id
+            )
         # ------------------------------------------
         # ЛИЧНЫЙ ЧАТ
         # ------------------------------------------
@@ -786,14 +931,19 @@ bot_app = (
     .build()
 )
 bot_app.add_handler(
-    TypeHandler(Update, update_router)
+    TypeHandler(
+        Update,
+        update_router
+    )
 )
 # ==================================================
 # FASTAPI
 # ==================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Starting J.A.R.V.I.S.")
+    logger.info(
+        "Starting J.A.R.V.I.S."
+    )
     await bot_app.initialize()
     await bot_app.start()
     await bot_app.bot.set_webhook(
@@ -876,7 +1026,10 @@ async def telegram_webhook(
 # ==================================================
 if __name__ == "__main__":
     port = int(
-        os.getenv("PORT", "10000")
+        os.getenv(
+            "PORT",
+            "10000"
+        )
     )
     uvicorn.run(
         app,
