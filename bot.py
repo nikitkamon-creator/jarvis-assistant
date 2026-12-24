@@ -68,6 +68,10 @@ logging.basicConfig(
 
 logger = logging.getLogger("JARVIS")
 
+# Не показываем HTTP-запросы с секретным Telegram-токеном.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 
 # =========================
 # GEMINI
@@ -275,8 +279,6 @@ def recognize_voice_sync(audio_path):
             timeout=90,
         )
 
-        result_text = ""
-
         with wave.open(wav_path, "rb") as audio:
             recognizer = KaldiRecognizer(
                 model,
@@ -297,11 +299,9 @@ def recognize_voice_sync(audio_path):
                 recognizer.FinalResult()
             )
 
-            result_text = result.get("text", "")
-
         logger.info("Voice recognition completed")
 
-        return result_text.strip()
+        return result.get("text", "").strip()
 
     finally:
         if os.path.exists(wav_path):
@@ -477,6 +477,9 @@ async def process_voice(
     )
 
     if not message or not message.voice:
+        logger.warning(
+            "Voice processing called without a voice message"
+        )
         return
 
     chat_id = message.chat_id
@@ -593,11 +596,20 @@ async def handle_private_message(
     message = update.message
 
     if not message:
+        logger.warning("Private handler received no message")
         return
+
+    logger.info(
+        "PRIVATE CONTENT: update_id=%s text=%s voice=%s",
+        update.update_id,
+        bool(message.text),
+        bool(message.voice),
+    )
 
     user = message.from_user
 
     if not user or user.id != OWNER_ID:
+        logger.info("Private message ignored: not owner")
         return
 
     if message.voice:
@@ -618,6 +630,8 @@ async def handle_private_message(
             )
             return
 
+        logger.info("Private text sent to Gemini")
+
         answer = await get_ai_answer(
             message.chat_id,
             message.text,
@@ -628,6 +642,11 @@ async def handle_private_message(
             message.chat_id,
             answer,
         )
+
+        logger.info("Private text response sent")
+        return
+
+    logger.info("Private message ignored: unsupported content")
 
 
 # =========================
@@ -641,7 +660,15 @@ async def handle_business_message(
     message = update.business_message
 
     if not message:
+        logger.warning("Business handler received no message")
         return
+
+    logger.info(
+        "BUSINESS CONTENT: update_id=%s text=%s voice=%s",
+        update.update_id,
+        bool(message.text),
+        bool(message.voice),
+    )
 
     if message.chat.type != "private":
         return
@@ -684,6 +711,10 @@ async def handle_business_message(
             connection_id,
         )
 
+        return
+
+    logger.info("Business message ignored: unsupported content")
+
 
 # =========================
 # ЕДИНЫЙ МАРШРУТИЗАТОР
@@ -694,6 +725,13 @@ async def update_router(
     context: ContextTypes.DEFAULT_TYPE,
 ):
     try:
+        logger.info(
+            "ROUTER RECEIVED: update_id=%s private=%s business=%s",
+            update.update_id,
+            bool(update.message),
+            bool(update.business_message),
+        )
+
         if update.business_message:
             logger.info("Update type: BUSINESS")
 
