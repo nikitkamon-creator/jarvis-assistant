@@ -4,4 +4,4 @@ fastapi
 uvicorn
 vosk==0.3.45
 imageio-ffmpeg
-piper-tts
+piper-tts>=1.9.0
