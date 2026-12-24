@@ -8,6 +8,7 @@ import urllib.request
 import subprocess
 import tempfile
 import wave
+
 from pathlib import Path
 from contextlib import asynccontextmanager
 
@@ -27,11 +28,12 @@ from telegram.ext import (
 
 from google import genai
 from vosk import Model, KaldiRecognizer
-from piper_tts import PiperVoice
+from piper import PiperVoice
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -55,6 +57,7 @@ MODEL_URL = (
 )
 
 MODEL_DIR = Path("/tmp/vosk-model-small-ru-0.22")
+
 PIPER_MODEL_URL = (
     "https://huggingface.co/rhasspy/piper-voices/resolve/main/"
     "ru/ru_RU/ruslan/medium/ru_RU-ruslan-medium.onnx"
@@ -62,14 +65,18 @@ PIPER_MODEL_URL = (
 
 PIPER_CONFIG_URL = PIPER_MODEL_URL + ".json"
 
-PIPER_MODEL_PATH = Path("/tmp/ru_RU-ruslan-medium.onnx")
+PIPER_MODEL_PATH = Path(
+    "/tmp/ru_RU-ruslan-medium.onnx"
+)
 
 vosk_model = None
 piper_voice = None
+
 piper_lock = asyncio.Lock()
 model_lock = asyncio.Lock()
 
 MEMORY_FILE = "jarvis_memory.json"
+
 
 try:
     with open(MEMORY_FILE, "r", encoding="utf-8") as f:
@@ -124,7 +131,10 @@ async def generate_with_retry(prompt):
                     contents=prompt
                 )
 
-                return response.text or "Не удалось подготовить ответ."
+                return (
+                    response.text
+                    or "Не удалось подготовить ответ."
+                )
 
             except Exception as error:
                 error_text = str(error)
@@ -138,12 +148,22 @@ async def generate_with_retry(prompt):
 
                 if not limited:
                     logger.exception("Gemini error")
-                    return "Произошла ошибка при подготовке ответа."
+                    return (
+                        "Произошла ошибка при подготовке ответа."
+                    )
 
                 if attempt == 3:
-                    return "Сейчас сервер перегружен. Попробуйте позже."
+                    return (
+                        "Сейчас сервер перегружен. "
+                        "Попробуйте позже."
+                    )
 
                 await asyncio.sleep(15 * (attempt + 1))
+
+
+def extract_model(zip_path):
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        archive.extractall("/tmp")
 
 
 async def load_vosk_model():
@@ -184,6 +204,7 @@ async def load_vosk_model():
 
         return vosk_model
 
+
 async def load_piper_voice():
     global piper_voice
 
@@ -200,7 +221,9 @@ async def load_piper_voice():
                 str(PIPER_MODEL_PATH)
             )
 
-        config_path = Path(str(PIPER_MODEL_PATH) + ".json")
+        config_path = Path(
+            str(PIPER_MODEL_PATH) + ".json"
+        )
 
         if not config_path.exists():
             logger.info("Downloading Piper voice config...")
@@ -221,9 +244,6 @@ async def load_piper_voice():
         logger.info("Piper voice loaded")
 
         return piper_voice
-def extract_model(zip_path):
-    with zipfile.ZipFile(zip_path, "r") as archive:
-        archive.extractall("/tmp")
 
 
 async def recognize_voice(file_path):
@@ -275,17 +295,8 @@ async def recognize_voice(file_path):
         if os.path.exists(wav_path):
             os.remove(wav_path)
 
+
 async def synthesize_speech(text):
-    voice = await load_piper_voice()
-
-    with tempfile.NamedTemporaryFile(
-        suffix=".wav",
-        delete=False
-    ) as temp:
-        audio_path = temp.name
-
-    
-    async def synthesize_speech(text):
     voice = await load_piper_voice()
 
     with tempfile.NamedTemporaryFile(
@@ -301,23 +312,37 @@ async def synthesize_speech(text):
     try:
         await asyncio.to_thread(synthesize)
         return audio_path
+
     except Exception:
         if os.path.exists(audio_path):
             os.remove(audio_path)
         raise
 
-    
-async def process_voice(message, context, business_connection_id=None):
+
+async def process_voice(
+    message,
+    context,
+    business_connection_id=None
+):
     if not message.voice:
         return
 
+    async def send_text(text):
+        await context.bot.send_message(
+            chat_id=message.chat_id,
+            text=text,
+            business_connection_id=business_connection_id
+        )
+
     if message.voice.file_size > 15 * 1024 * 1024:
-        await message.reply_text("Голосовое сообщение слишком большое.")
+        await send_text("Голосовое сообщение слишком большое.")
         return
 
-    await message.reply_text("Сэр, анализирую голосовое сообщение...")
+    await send_text("Сэр, анализирую голосовое сообщение...")
 
     file_path = None
+    audio_path = None
+    answer_sent = False
 
     try:
         telegram_file = await context.bot.get_file(
@@ -335,7 +360,7 @@ async def process_voice(message, context, business_connection_id=None):
         recognized_text = await recognize_voice(file_path)
 
         if not recognized_text.strip():
-            await message.reply_text(
+            await send_text(
                 "Не удалось распознать речь. Попробуйте ещё раз."
             )
             return
@@ -348,29 +373,35 @@ async def process_voice(message, context, business_connection_id=None):
 
         answer = await generate_with_retry(prompt)
 
-                # Текстовый ответ не отправляем — только голосовой.
-        )
         audio_path = await synthesize_speech(answer)
 
-        try:
-            with open(audio_path, "rb") as audio:
-                await message.reply_voice(voice=audio)
-        finally:
-            if os.path.exists(audio_path):
-                os.remove(audio_path)
-        
+        with open(audio_path, "rb") as audio:
+            await context.bot.send_voice(
+                chat_id=message.chat_id,
+                voice=audio,
+                business_connection_id=business_connection_id
+            )
+
+        answer_sent = True
 
     except Exception:
         logger.exception("Voice processing error")
 
-        await message.reply_text(
-            "Не удалось обработать голосовое сообщение. "
-            "Попробуйте позже."
-        )
+        if not answer_sent:
+            try:
+                await send_text(
+                    "Не удалось обработать голосовое сообщение. "
+                    "Попробуйте позже."
+                )
+            except Exception:
+                logger.exception("Could not send voice error message")
 
     finally:
         if file_path and os.path.exists(file_path):
             os.remove(file_path)
+
+        if audio_path and os.path.exists(audio_path):
+            os.remove(audio_path)
 
 
 async def private_message_handler(update, context):
@@ -440,7 +471,10 @@ async def business_update_handler(update, context):
     if not connection.rights or not connection.rights.can_reply:
         return
 
-    if message.from_user and message.from_user.id == connection.user.id:
+    if (
+        message.from_user
+        and message.from_user.id == connection.user.id
+    ):
         return
 
     if message.voice:
@@ -488,6 +522,7 @@ async def business_update_handler(update, context):
 
 
 bot_app = Application.builder().token(TOKEN).build()
+
 
 bot_app.add_handler(
     CommandHandler("voice", voice_command)
@@ -540,7 +575,9 @@ server = FastAPI(lifespan=lifespan)
 
 @server.get("/")
 async def home():
-    return {"status": "J.A.R.V.I.S. is running"}
+    return {
+        "status": "J.A.R.V.I.S. is running"
+    }
 
 
 @server.post("/telegram")
@@ -554,7 +591,10 @@ async def telegram_webhook(request: Request):
 
     data = await request.json()
 
-    update = Update.de_json(data, bot_app.bot)
+    update = Update.de_json(
+        data,
+        bot_app.bot
+    )
 
     await bot_app.process_update(update)
 
