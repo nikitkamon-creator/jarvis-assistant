@@ -27,6 +27,7 @@ from telegram.ext import (
 
 from google import genai
 from vosk import Model, KaldiRecognizer
+from piper_tts import PiperVoice
 
 
 logging.basicConfig(level=logging.INFO)
