@@ -129,13 +129,14 @@ async def generate_image(prompt: str) -> bytes:
         )
 
     if response.status_code != 200:
-        logger.error(
-            "Cloudflare image request failed: HTTP %s",
-            response.status_code,
-        )
-        raise RuntimeError(
-            "Cloudflare не смог создать изображение."
-        )
+    logger.error(
+        "Cloudflare image request failed: HTTP %s; response: %s",
+        response.status_code,
+        response.text[:2000],
+    )
+    raise RuntimeError(
+        "Cloudflare не смог создать изображение."
+    )
 
     content_type = response.headers.get("content-type", "").lower()
 
