@@ -18,7 +18,8 @@ import psycopg
 
 from psycopg.rows import dict_row
 from bs4 import BeautifulSoup
-from duckduckgo_search import DDGS
+
+from ddgs import DDGS
 from pypdf import PdfReader
 
 from fastapi import FastAPI, Request, HTTPException
