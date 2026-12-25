@@ -200,7 +200,7 @@ def init_database_sync():
                     learning_mode BOOLEAN DEFAULT TRUE
                 )
             """)
-                        cur.execute("""
+            cur.execute("""
                 ALTER TABLE jarvis_memory
                 ADD COLUMN IF NOT EXISTS category TEXT DEFAULT 'general'
             """)
