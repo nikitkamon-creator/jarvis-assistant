@@ -1491,7 +1491,7 @@ async def handle_command(update, context):
     command = text.split()[0].split("@")[0].lower()
     argument = text.partition(" ")[2].strip()
 
-        if command == "/start":
+    if command == "/start":
         await message.reply_text(
             "🔷 J.A.R.V.I.S. ONLINE\n\n"
             "Здравствуйте! Система успешно запущена.\n\n"
