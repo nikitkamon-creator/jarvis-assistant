@@ -1491,9 +1491,15 @@ async def handle_command(update, context):
     command = text.split()[0].split("@")[0].lower()
     argument = text.partition(" ")[2].strip()
 
-    if command == "/start":
+        if command == "/start":
         await message.reply_text(
-            "Привет! Я J.A.R.V.I.S. Твой персональный цифровой ассистент.\n\n"
+            "🔷 J.A.R.V.I.S. ONLINE\n\n"
+            "Здравствуйте! Система успешно запущена.\n\n"
+            "🧠 Искусственный интеллект: Gemini\n"
+            "🗄 База данных: Neon PostgreSQL\n"
+            "🎨 Генерация изображений: Cloudflare\n"
+            "🟢 Статус: основные системы готовы.\n\n"
+            "Чем могу помочь?\n\n"
             + HELP_TEXT,
             parse_mode="HTML",
         )
