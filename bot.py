@@ -200,6 +200,15 @@ def init_database_sync():
                     learning_mode BOOLEAN DEFAULT TRUE
                 )
             """)
+                        cur.execute("""
+                ALTER TABLE jarvis_memory
+                ADD COLUMN IF NOT EXISTS category TEXT DEFAULT 'general'
+            """)
+
+            cur.execute("""
+                ALTER TABLE jarvis_memory_pending
+                ADD COLUMN IF NOT EXISTS category TEXT DEFAULT 'general'
+            """)
 
             cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_jarvis_tasks_plan
