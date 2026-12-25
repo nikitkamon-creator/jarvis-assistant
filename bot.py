@@ -129,14 +129,16 @@ async def generate_image(prompt: str) -> bytes:
         )
 
     if response.status_code != 200:
-    logger.error(
-        "Cloudflare image request failed: HTTP %s; response: %s",
-        response.status_code,
-        response.text[:2000],
-    )
-    raise RuntimeError(
-        "Cloudflare не смог создать изображение."
-    )
+        # Ответ Cloudflare нужен для диагностики 401, 403, 429 и других ошибок.
+        logger.error(
+            "Cloudflare image request failed: HTTP %s; response: %s",
+            response.status_code,
+            response.text[:2000],
+        )
+        raise RuntimeError(
+            f"Cloudflare вернул HTTP {response.status_code}. "
+            "Подробности записаны в лог Render."
+        )
 
     content_type = response.headers.get("content-type", "").lower()
 
@@ -155,6 +157,9 @@ async def generate_image(prompt: str) -> bytes:
                 validate=True,
             )
         except Exception:
+            logger.exception(
+                "Could not decode Cloudflare image response"
+            )
             raise RuntimeError(
                 "Не удалось получить изображение от Cloudflare."
             )
@@ -377,9 +382,7 @@ async def delete_task(task_id):
         "DELETE FROM jarvis_tasks WHERE owner_id=%s AND id=%s",
         (OWNER_ID, task_id),
     )
-
-
-# =========================================================
+    # =========================================================
 # REMINDERS
 # =========================================================
 async def add_reminder(chat_id, content, remind_at):
@@ -564,7 +567,9 @@ def safe_calculate(expression):
         raise ValueError("Unsupported expression")
 
     return evaluate(tree)
-    # =========================================================
+
+
+# =========================================================
 # WEB SEARCH — RELEVANCE FILTERING AND QUERY FALLBACKS
 # =========================================================
 def search_web_sync(query):
@@ -865,9 +870,7 @@ async def ask_gemini(user_text):
 Отвечай естественно и понятно.
 """
     return await gemini_request(prompt)
-
-
-# =========================================================
+    # =========================================================
 # WEATHER
 # =========================================================
 CITY_FORMS = {
@@ -1326,7 +1329,9 @@ async def handle_command(text, message, context):
         return "Обучающий режим выключен."
 
     return None
-    # =========================================================
+
+
+# =========================================================
 # NATURAL REMINDERS
 # =========================================================
 async def natural_reminder(text, chat_id):
@@ -1776,3 +1781,4 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=port,
     )
+    
