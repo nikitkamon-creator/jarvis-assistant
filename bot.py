@@ -45,6 +45,12 @@ MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 # Cloudflare Workers AI — генерация изображений
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+logger.info(
+    "Cloudflare token diagnostic: present=%s, length=%s, starts_with_bearer=%s",
+    bool(CLOUDFLARE_API_TOKEN),
+    len(CLOUDFLARE_API_TOKEN),
+    CLOUDFLARE_API_TOKEN.lower().startswith("bearer ")
+)
 CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 
 SIGNATURE = "J.A.R.V.I.S. | Персональный цифровой ассистент"
