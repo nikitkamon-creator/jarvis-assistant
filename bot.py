@@ -246,9 +246,7 @@ async def gemini_request(
         "contents": contents or [
             {
                 "role": "user",
-                "parts": [
-                    {"text": prompt}
-                ],
+                "parts": [{"text": prompt}],
             }
         ],
         "generationConfig": {
@@ -259,9 +257,7 @@ async def gemini_request(
 
     if system_instruction:
         payload["systemInstruction"] = {
-            "parts": [
-                {"text": system_instruction}
-            ]
+            "parts": [{"text": system_instruction}]
         }
 
     async with httpx.AsyncClient(timeout=90) as client:
@@ -273,13 +269,36 @@ async def gemini_request(
                     json=payload,
                 )
 
-                if response.status_code in (429, 500, 502, 503, 504):
+                if response.status_code == 429:
+                    error_text = response.text.lower()
+
+                    quota_exhausted = any(
+                        marker in error_text
+                        for marker in (
+                            "quota exceeded",
+                            "free_tier_requests",
+                            "daily limit",
+                            "resource_exhausted",
+                    ))
+
+                    if quota_exhausted:
+                        logger.warning(
+                            "Закончилась квота Gemini: %s",
+                            response.text[:500],
+                        )
+                        return (
+                            "Сегодня закончилась доступная квота "
+                            "Gemini. Попробуй позже."
+                        )
+
+                if response.status_code in (
+                    429, 500, 502, 503, 504
+                ):
                     logger.warning(
                         "Gemini временно недоступен. "
-                        "Попытка %s из 3. Код: %s. Ответ: %s",
+                        "Попытка %s из 3. Код: %s",
                         attempt + 1,
                         response.status_code,
-                        response.text[:500],
                     )
 
                     if attempt < 2:
@@ -290,10 +309,12 @@ async def gemini_request(
                 data = response.json()
                 break
 
-            except (httpx.TimeoutException, httpx.TransportError) as error:
+            except (
+                httpx.TimeoutException,
+                httpx.TransportError,
+            ) as error:
                 logger.warning(
-                    "Ошибка соединения с Gemini, попытка %s из 3: %s",
-                    attempt + 1,
+                    "Ошибка соединения с Gemini: %s",
                     error,
                 )
 
@@ -306,7 +327,10 @@ async def gemini_request(
         try:
             return data["candidates"][0]["content"]["parts"][0]["text"]
         except (KeyError, IndexError, TypeError):
-            logger.error("Неожиданный ответ Gemini: %s", data)
+            logger.error(
+                "Неожиданный ответ Gemini: %s",
+                data,
+            )
             return "Не удалось получить ответ от Gemini."
 
 
