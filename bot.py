@@ -265,20 +265,49 @@ async def gemini_request(
         }
 
     async with httpx.AsyncClient(timeout=90) as client:
-        response = await client.post(
-            url,
-            headers=headers,
-            json=payload,
-        )
+        for attempt in range(3):
+            try:
+                response = await client.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                )
 
-        response.raise_for_status()
-        data = response.json()
+                if response.status_code in (429, 500, 502, 503, 504):
+                    logger.warning(
+                        "Gemini временно недоступен. "
+                        "Попытка %s из 3. Код: %s. Ответ: %s",
+                        attempt + 1,
+                        response.status_code,
+                        response.text[:500],
+                    )
 
-    try:
-        return data["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError, TypeError):
-        logger.error("Неожиданный ответ Gemini: %s", data)
-        return "Не удалось получить ответ от Gemini."
+                    if attempt < 2:
+                        await asyncio.sleep(2 ** attempt)
+                        continue
+
+                response.raise_for_status()
+                data = response.json()
+                break
+
+            except (httpx.TimeoutException, httpx.TransportError) as error:
+                logger.warning(
+                    "Ошибка соединения с Gemini, попытка %s из 3: %s",
+                    attempt + 1,
+                    error,
+                )
+
+                if attempt < 2:
+                    await asyncio.sleep(2 ** attempt)
+                    continue
+
+                raise
+
+        try:
+            return data["candidates"][0]["content"]["parts"][0]["text"]
+        except (KeyError, IndexError, TypeError):
+            logger.error("Неожиданный ответ Gemini: %s", data)
+            return "Не удалось получить ответ от Gemini."
 
 
 # ============================================================
