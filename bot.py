@@ -51,6 +51,8 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -226,7 +228,8 @@ def init_database_sync():
 # ============================================================
 # GEMINI
 # ============================================================
-
+class GeminiQuotaExceeded(Exception):
+    pass
 async def gemini_request(
     prompt=None,
     contents=None,
@@ -286,10 +289,9 @@ async def gemini_request(
                             "Закончилась квота Gemini: %s",
                             response.text[:500],
                         )
-                        return (
-                            "Сегодня закончилась доступная квота "
-                            "Gemini. Попробуй позже."
-                        )
+                        raise GeminiQuotaExceeded(
+    "Квота Gemini исчерпана"
+)
 
                 if response.status_code in (
                     429, 500, 502, 503, 504
@@ -332,6 +334,67 @@ async def gemini_request(
                 data,
             )
             return "Не удалось получить ответ от Gemini."
+            # ============================================================
+# GROQ FALLBACK
+# ============================================================
+
+async def groq_request(contents, system_instruction=None):
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY не задан")
+
+    url = "https://api.groq.com/openai/v1/chat/completions"
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    messages = []
+
+    if system_instruction:
+        messages.append({
+            "role": "system",
+            "content": system_instruction,
+        })
+
+    for item in contents:
+        role = item.get("role")
+
+        if role == "model":
+            role = "assistant"
+
+        if role not in ("user", "assistant"):
+            continue
+
+        text = "\n".join(
+            part.get("text", "")
+            for part in item.get("parts", [])
+        )
+
+        messages.append({
+            "role": role,
+            "content": text,
+        })
+
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": 4096,
+    }
+
+    async with httpx.AsyncClient(timeout=90) as client:
+        response = await client.post(
+            url,
+            headers=headers,
+            json=payload,
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        return data["choices"][0]["message"]["content"]
 
 
 # ============================================================
