@@ -227,7 +227,11 @@ def init_database_sync():
 # GEMINI
 # ============================================================
 
-async def gemini_request(prompt):
+async def gemini_request(
+    prompt=None,
+    contents=None,
+    system_instruction=None,
+):
     url = (
         "https://generativelanguage.googleapis.com/"
         f"v1beta/models/{GEMINI_MODEL}:generateContent"
@@ -239,11 +243,12 @@ async def gemini_request(prompt):
     }
 
     payload = {
-        "contents": [
+        "contents": contents or [
             {
+                "role": "user",
                 "parts": [
                     {"text": prompt}
-                ]
+                ],
             }
         ],
         "generationConfig": {
@@ -251,6 +256,13 @@ async def gemini_request(prompt):
             "maxOutputTokens": 4096,
         },
     }
+
+    if system_instruction:
+        payload["systemInstruction"] = {
+            "parts": [
+                {"text": system_instruction}
+            ]
+        }
 
     async with httpx.AsyncClient(timeout=90) as client:
         response = await client.post(
@@ -1361,34 +1373,59 @@ async def ask_gemini(user_text):
         for row in memory_rows
     )
 
-    history_text = "\n".join(
-        f'{row["role"]}: {row["content"]}'
-        for row in reversed(history)
-    )
-
-    prompt = f"""
+    system_instruction = f"""
 Ты — J.A.R.V.I.S., персональный цифровой ассистент.
 
-Отвечай понятно, полезно и по делу.
-Используй русский язык, если пользователь не просит другой.
+ТВОЯ ЛИЧНОСТЬ:
+- Ты спокойный, умный и внимательный ассистент.
+- Общайся естественно и уверенно.
+- Не будь чрезмерно формальным.
+- Используй русский язык, если пользователь не просит другой.
 
-Известная информация:
+ПРАВИЛА:
+- Учитывай контекст предыдущих сообщений.
+- Понимай продолжение разговора.
+- Не заставляй пользователя повторять известную информацию.
+- Если не знаешь ответа, честно скажи об этом.
+- Не выдумывай факты.
+- Объясняй сложные вещи понятным языком.
+- При сложных задачах разбивай решение на этапы.
+
+ИЗВЕСТНАЯ ИНФОРМАЦИЯ О ВЛАДЕЛЬЦЕ:
 {memory_text}
-
-История разговора:
-{history_text}
-
-Новое сообщение пользователя:
-{user_text}
 """
 
-    answer = await gemini_request(prompt)
+    contents = []
+
+    for row in reversed(history):
+        role = row["role"]
+
+        if role not in ("user", "assistant"):
+            continue
+
+        contents.append({
+            "role": "model" if role == "assistant" else "user",
+            "parts": [
+                {"text": row["content"]}
+            ],
+        })
+
+    contents.append({
+        "role": "user",
+        "parts": [
+            {"text": user_text}
+        ],
+    })
+
+    answer = await gemini_request(
+        contents=contents,
+        system_instruction=system_instruction,
+    )
 
     await save_history("user", user_text)
     await save_history("assistant", answer)
 
     return answer
-
 
 # ============================================================
 # MEMORY CONFIRMATION
