@@ -1481,67 +1481,79 @@ async def set_learning_mode(enabled):
 # ============================================================
 
 async def ask_gemini(user_text):
-    history = await get_history()
-    memory_rows = await get_memory()
+history = await get_history()
+memory_rows = await get_memory()
 
-    memory_text = "\n".join(
-        row["content"]
-        for row in memory_rows
-    )
+memory_text = "\n".join(
+    row["content"]
+    for row in memory_rows
+)
+system_instruction = f"""
 
-    system_instruction = f"""
 Ты — J.A.R.V.I.S., персональный цифровой ассистент.
 
 ТВОЯ ЛИЧНОСТЬ:
-- Ты спокойный, умный и внимательный ассистент.
-- Общайся естественно и уверенно.
-- Не будь чрезмерно формальным.
-- Используй русский язык, если пользователь не просит другой.
+
+* Ты спокойный, умный и внимательный ассистент.
+* Общайся естественно и уверенно.
+* Не будь чрезмерно формальным.
+* Используй русский язык, если пользователь не просит другой.
 
 ПРАВИЛА:
-- Учитывай контекст предыдущих сообщений.
-- Понимай продолжение разговора.
-- Не заставляй пользователя повторять известную информацию.
-- Если не знаешь ответа, честно скажи об этом.
-- Не выдумывай факты.
-- Объясняй сложные вещи понятным языком.
-- При сложных задачах разбивай решение на этапы.
+
+* Учитывай контекст предыдущих сообщений.
+* Понимай продолжение разговора.
+* Не заставляй пользователя повторять известную информацию.
+* Если не знаешь ответа, честно скажи об этом.
+* Не выдумывай факты.
+* Объясняй сложные вещи понятным языком.
+* При сложных задачах разбивай решение на этапы.
 
 ИЗВЕСТНАЯ ИНФОРМАЦИЯ О ВЛАДЕЛЬЦЕ:
 {memory_text}
-"""
+“””
 
-    contents = []
-
-    for row in reversed(history):
-        role = row["role"]
-
-        if role not in ("user", "assistant"):
-            continue
-
-        contents.append({
-            "role": "model" if role == "assistant" else "user",
-            "parts": [
-                {"text": row["content"]}
-            ],
-        })
-
+contents = []
+for row in reversed(history):
+    role = row["role"]
+    if role not in ("user", "assistant"):
+        continue
     contents.append({
-        "role": "user",
+        "role": "model" if role == "assistant" else "user",
         "parts": [
-            {"text": user_text}
+            {"text": row["content"]}
         ],
     })
-
+contents.append({
+    "role": "user",
+    "parts": [
+        {"text": user_text}
+    ],
+})
+try:
     answer = await gemini_request(
         contents=contents,
         system_instruction=system_instruction,
     )
-
-    await save_history("user", user_text)
-    await save_history("assistant", answer)
-
-    return answer
+except GeminiQuotaExceeded:
+    logger.warning(
+        "Gemini: квота исчерпана. Переключение на Groq."
+    )
+    try:
+        answer = await groq_request(
+            contents=contents,
+            system_instruction=system_instruction,
+        )
+    except Exception:
+        logger.exception("Ошибка резервной модели Groq")
+        answer = (
+            "Gemini исчерпал дневную квоту, "
+            "а резервная модель Groq сейчас недоступна. "
+            "Попробуй позже."
+        )
+await save_history("user", user_text)
+await save_history("assistant", answer)
+return answer
 
 # ============================================================
 # MEMORY CONFIRMATION
