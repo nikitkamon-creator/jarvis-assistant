@@ -501,7 +501,7 @@ async def business_message(update, context):
             WHERE owner_id=%s AND business_connection_id=%s AND chat_id=%s
             ORDER BY id DESC LIMIT 20""", (OWNER_ID,cid,chat), True)
         
-        system = “””
+        system = """
 Ты J.A.R.V.I.S. — интеллектуальный ИИ-ассистент Никиты.
 
 ТВОЯ ЛИЧНОСТЬ:
