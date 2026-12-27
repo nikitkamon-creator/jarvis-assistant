@@ -538,7 +538,7 @@ async def business_message(update, context):
 * Не придумывай факты, если не знаешь ответа.
 
 Отвечай на языке собеседника.
-“””
+"""
         messages = [{"role":"system","content":system}] + list(reversed(rows or [])) + [{"role":"user","content":m.text.strip()}]
         answer = await ai(messages=messages)
         c = await context.bot.get_business_connection(cid)
