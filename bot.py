@@ -1176,7 +1176,7 @@ async def handle_business_access_command(update, context):
                     rows = cur.fetchall()
                     if rows:
                         reply = "✅ Разрешённые чаты:\n" + "\n".join(
-                            str(row[0]) for row in rows
+                            str(row["chat_id"]) for row in rows
                         )
                     else:
                         reply = "Пока нет разрешённых чатов."
@@ -1238,9 +1238,12 @@ async def process_business_text(update, context):
                 )
                 rows = cur.fetchall()
         history = [
-            {"role": row[0], "parts": [{"text": row[1]}]}
-            for row in reversed(rows)
-        ]
+    {
+        "role": "model" if row["role"] == "assistant" else row["role"],
+        "parts": [{"text": row["content"]}],
+    }
+    for row in reversed(rows)
+]
         history.append({
             "role": "user",
             "parts": [{"text": user_text}],
