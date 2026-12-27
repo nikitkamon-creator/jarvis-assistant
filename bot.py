@@ -117,6 +117,26 @@ def init_database_sync():
         "CREATE INDEX IF NOT EXISTS idx_jarvis_tasks_plan ON jarvis_tasks(owner_id, due_at)",
         "CREATE INDEX IF NOT EXISTS idx_jarvis_memory_pending ON jarvis_memory_pending(owner_id)",
         "CREATE INDEX IF NOT EXISTS idx_jarvis_history_owner_time ON jarvis_history(owner_id, created_at DESC, id DESC)",
+                """CREATE TABLE IF NOT EXISTS jarvis_business_allowed (
+            id SERIAL PRIMARY KEY,
+            owner_id BIGINT NOT NULL,
+            business_connection_id TEXT NOT NULL,
+            chat_id BIGINT NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW(),
+            UNIQUE(owner_id, business_connection_id, chat_id)
+        )""",
+        """CREATE TABLE IF NOT EXISTS jarvis_business_history (
+            id SERIAL PRIMARY KEY,
+            owner_id BIGINT NOT NULL,
+            business_connection_id TEXT NOT NULL,
+            chat_id BIGINT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )""",
+        """CREATE INDEX IF NOT EXISTS idx_jarvis_business_history
+        ON jarvis_business_history
+        (owner_id, business_connection_id, chat_id, created_at DESC, id DESC)""",
     ]
     with db_connect() as conn:
         with conn.cursor() as cur:
@@ -1103,21 +1123,166 @@ async def process_owner_text(update, context):
         logger.exception("Ошибка обработки сообщения владельца")
         await message.reply_text("Произошла ошибка. Попробуй ещё раз позже.")
 
-
+async def handle_business_access_command(update, context):
+    message = update.effective_message
+    if not message or not message.text:
+        return False
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return False
+    if not message.business_connection_id:
+        return False
+    command = message.text.strip().split()[0].split("@")[0].lower()
+    if command not in ("/allow", "/deny", "/allowed"):
+        return False
+    connection_id = message.business_connection_id
+    chat_id = message.chat_id
+    try:
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                if command == "/allow":
+                    cur.execute(
+                        """
+                        INSERT INTO jarvis_business_allowed
+                        (owner_id, business_connection_id, chat_id)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (owner_id, business_connection_id, chat_id)
+                        DO NOTHING
+                        """,
+                        (OWNER_ID, connection_id, chat_id),
+                    )
+                    reply = "✅ Этому собеседнику разрешено общение с J.A.R.V.I.S."
+                elif command == "/deny":
+                    cur.execute(
+                        """
+                        DELETE FROM jarvis_business_allowed
+                        WHERE owner_id = %s
+                        AND business_connection_id = %s
+                        AND chat_id = %s
+                        """,
+                        (OWNER_ID, connection_id, chat_id),
+                    )
+                    reply = "🚫 Доступ этого собеседника закрыт."
+                else:
+                    cur.execute(
+                        """
+                        SELECT chat_id
+                        FROM jarvis_business_allowed
+                        WHERE owner_id = %s
+                        AND business_connection_id = %s
+                        ORDER BY created_at DESC
+                        """,
+                        (OWNER_ID, connection_id),
+                    )
+                    rows = cur.fetchall()
+                    if rows:
+                        reply = "✅ Разрешённые чаты:\n" + "\n".join(
+                            str(row[0]) for row in rows
+                        )
+                    else:
+                        reply = "Пока нет разрешённых чатов."
+            conn.commit()
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=reply,
+            business_connection_id=connection_id,
+        )
+    except Exception:
+        logger.exception("Ошибка управления Business-доступом")
+        await message.reply_text("Не удалось изменить разрешения.")
+    return True
 async def process_business_text(update, context):
     message = update.effective_message
     if not message or not message.text:
         return
+    if not message.business_connection_id:
+        return
+    if not message.from_user:
+        return
+    # Не отвечаем на собственные сообщения владельца
+    if message.from_user.id == OWNER_ID:
+        return
+    owner_id = OWNER_ID
+    connection_id = message.business_connection_id
+    chat_id = message.chat_id
+    user_text = message.text.strip()
     try:
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                # Проверяем разрешение на общение
+                cur.execute(
+                    """
+                    SELECT 1
+                    FROM jarvis_business_allowed
+                    WHERE owner_id = %s
+                    AND business_connection_id = %s
+                    AND chat_id = %s
+                    LIMIT 1
+                    """,
+                    (owner_id, connection_id, chat_id),
+                )
+                allowed = cur.fetchone()
+                if not allowed:
+                    return
+                # Получаем историю только этого собеседника
+                cur.execute(
+                    """
+                    SELECT role, content
+                    FROM jarvis_business_history
+                    WHERE owner_id = %s
+                    AND business_connection_id = %s
+                    AND chat_id = %s
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 20
+                    """,
+                    (owner_id, connection_id, chat_id),
+                )
+                rows = cur.fetchall()
+        history = [
+            {"role": row[0], "parts": [{"text": row[1]}]}
+            for row in reversed(rows)
+        ]
+        history.append({
+            "role": "user",
+            "parts": [{"text": user_text}],
+        })
+        system_instruction = """
+Ты — J.A.R.V.I.S., цифровой ассистент владельца Telegram-аккаунта.
+Общайся естественно, дружелюбно и грамотно.
+Поддерживай контекст разговора с конкретным собеседником.
+Не используй личную память владельца и сведения из других чатов.
+Не выдавай себя за человека или за владельца аккаунта.
+Если спрашивают, кто отвечает, честно скажи, что ты цифровой ассистент.
+Не выдумывай личные сведения владельца, его решения,
+цены, обещания, наличие товаров или условия услуг.
+Если не знаешь ответа, честно сообщи об этом.
+"""
         answer = await ai_request_with_fallback(
-            f"""Ты — J.A.R.V.I.S., персональный цифровой ассистент.
-Отвечай понятно и вежливо. Не используй личную память владельца.
-Сообщение:
-{message.text.strip()}"""
+            contents=history,
+            system_instruction=system_instruction,
         )
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO jarvis_business_history
+                    (owner_id, business_connection_id, chat_id, role, content)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (owner_id, connection_id, chat_id, "user", user_text),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO jarvis_business_history
+                    (owner_id, business_connection_id, chat_id, role, content)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (owner_id, connection_id, chat_id, "assistant", answer),
+                )
+            conn.commit()
         await context.bot.send_message(
-            chat_id=message.chat_id, text=answer[:4000],
-            business_connection_id=message.business_connection_id,
+            chat_id=chat_id,
+            text=answer[:4000],
+            business_connection_id=connection_id,
         )
     except Exception:
         logger.exception("Ошибка обработки Telegram Business сообщения")
@@ -1125,17 +1290,35 @@ async def process_business_text(update, context):
 
 async def update_router(update, context):
     message = update.effective_message
+
     if not message:
         return
+
     if message.document:
         if message.from_user and message.from_user.id == OWNER_ID:
             await read_document(update, context)
         return
+
     if not message.text:
         return
+
+    # Telegram Business
     if message.business_connection_id:
+
+        # Команды владельца для управления доступом
+        if message.from_user and message.from_user.id == OWNER_ID:
+            await handle_business_access_command(update, context)
+            return
+
+        # Не обрабатываем сообщения без отправителя
+        if not message.from_user:
+            return
+
+        # Обрабатываем сообщения собеседников
         await process_business_text(update, context)
         return
+
+    # Обычный личный чат с владельцем
     if message.from_user and message.from_user.id == OWNER_ID:
         await process_owner_text(update, context)
 
