@@ -39,7 +39,6 @@ if not all((TOKEN, WEBHOOK_URL, WEBHOOK_SECRET, DB_URL, OWNER_ID)):
 if not (GEMINI_KEY or GROQ_KEY):
     raise RuntimeError("Нужно задать GEMINI_API_KEY или GROQ_API_KEY")
 
-
 # DATABASE: использует реальные имена колонок из схемы Neon.
 def connect():
     return psycopg.connect(DB_URL, connect_timeout=15, row_factory=dict_row)
@@ -78,7 +77,6 @@ def init_database_sync():
 
 async def init_db():
     await asyncio.to_thread(init_database_sync)
-
 
 # AI: внутри приложения единый формат OpenAI messages.
 def to_gemini(messages):
@@ -135,7 +133,6 @@ async def ai(prompt=None, messages=None):
         return await groq(messages)
     raise RuntimeError("ИИ-провайдер не настроен")
 
-
 # MEMORY: Neon columns are only id, owner_id, content.
 def sensitive(text):
     return bool(re.search(r"password|парол|api[_ -]?key|token|секрет|secret|паспорт|номер карты", text, re.I))
@@ -174,7 +171,6 @@ async def memory_search(term):
 async def memory_delete(item_id):
     return await query("DELETE FROM jarvis_memory WHERE owner_id=%s AND id=%s", (OWNER_ID, item_id)) > 0
 
-
 # NOTES
 async def note_add(content):
     await query("INSERT INTO jarvis_notes(owner_id,content) VALUES(%s,%s)", (OWNER_ID, content))
@@ -185,7 +181,6 @@ async def notes_list():
 
 async def note_delete(item_id):
     return await query("DELETE FROM jarvis_notes WHERE owner_id=%s AND id=%s", (OWNER_ID, item_id)) > 0
-
 
 # TASKS
 PRIORITIES = {"low": "Низкий", "medium": "Средний", "high": "Высокий"}
@@ -244,7 +239,6 @@ async def plan_text():
     return await ai("Составь план по задачам, учитывай сроки, ничего не добавляй:\n" +
                     "\n".join(fmt_task(x) for x in rows))
 
-
 # REMINDERS
 async def reminder_add(chat_id, content, when):
     await query("INSERT INTO jarvis_reminders(owner_id,chat_id,content,remind_at) VALUES(%s,%s,%s,%s)",
@@ -277,7 +271,6 @@ async def reminder_loop(application):
         except Exception:
             log.exception("Reminder loop error")
         await asyncio.sleep(30)
-
 
 # UTILITIES
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
@@ -339,7 +332,6 @@ async def pdf_text(data):
         return "\n\n".join(p.extract_text() or "" for p in reader.pages[:30])[:20000]
     return await asyncio.to_thread(extract)
 
-
 # HISTORY + SETTINGS use owner_id, not user_id/key/value.
 async def history_get(limit=20):
     rows = await query("SELECT role,content FROM jarvis_history WHERE owner_id=%s ORDER BY id DESC LIMIT %s",
@@ -362,7 +354,6 @@ async def learning_set(enabled):
                    ON CONFLICT(owner_id) DO UPDATE SET learning_mode=EXCLUDED.learning_mode""",
                 (OWNER_ID, enabled))
 
-
 HELP = """🤖 J.A.R.V.I.S.
 /start /help /status /clear
 /remember текст — сохранить факт
@@ -376,7 +367,6 @@ HELP = """🤖 J.A.R.V.I.S.
 /calc выражение /search запрос /weather город
 /translate текст /image описание
 /learn_on /learn_off"""
-
 
 def parse_id(value):
     if not value.isdigit():
@@ -447,7 +437,6 @@ async def command_handler(update, context):
         out = "Не удалось выполнить команду. Попробуй позже."
     await msg.reply_text(str(out)[:4000])
 
-
 async def owner_message(update, context):
     msg, user = update.effective_message, update.effective_user
     if not msg or not user or user.id != OWNER_ID: return
@@ -488,7 +477,6 @@ async def owner_message(update, context):
         log.exception("Owner message failed")
         await msg.reply_text("Произошла ошибка при обработке сообщения. Попробуй позже.")
 
-
 # TELEGRAM BUSINESS — разрешённые чаты выбираются в Telegram Business.
 async def business_connection_update(update, context):
     c = update.business_connection
@@ -527,7 +515,6 @@ async def business_message(update, context):
     except Exception:
         log.exception("Business message failed")
 
-
 async def router(update, context):
     if update.business_connection:
         await business_connection_update(update, context); return
@@ -537,7 +524,6 @@ async def router(update, context):
     if not msg or not user or user.id != OWNER_ID: return
     if msg.text and msg.text.startswith("/"): await command_handler(update, context)
     else: await owner_message(update, context)
-
 
 telegram_app = None
 reminder_task = None
@@ -579,15 +565,30 @@ async def health():
     return {"status":"ok"}
 
 @app.post("/telegram")
-async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: str = Header(default=None)):
-    if not secrets.compare_digest(x_telegram_bot_api_secret_token or "", WEBHOOK_SECRET):
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str = Header(default=None)
+):
+    received_secret = x_telegram_bot_api_secret_token or ""
+    matches = secrets.compare_digest(received_secret, WEBHOOK_SECRET)
+
+    log.warning(
+        "Webhook secret diagnostic: header_present=%s configured_secret_present=%s matches=%s",
+        bool(received_secret),
+        bool(WEBHOOK_SECRET),
+        matches
+    )
+
+    if not matches:
         raise HTTPException(status_code=403, detail="Forbidden")
+
     if telegram_app is None:
         raise HTTPException(status_code=503, detail="Bot is starting")
+
     try:
         update = Update.de_json(await request.json(), telegram_app.bot)
         await telegram_app.process_update(update)
-        return {"ok":True}
+        return {"ok": True}
     except Exception:
         log.exception("Webhook processing error")
         raise HTTPException(status_code=500, detail="Webhook processing error")
