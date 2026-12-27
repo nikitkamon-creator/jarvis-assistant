@@ -584,7 +584,6 @@ async def lifespan(app):
             except asyncio.CancelledError: pass
         if telegram_app:
             try:
-                await telegram_app.bot.delete_webhook()
                 await telegram_app.stop()
                 await telegram_app.shutdown()
             except Exception:
