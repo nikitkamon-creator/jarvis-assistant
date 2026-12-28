@@ -468,15 +468,15 @@ async def owner_message(update, context):
         learning = await learning_get()
         system = "Ты J.A.R.V.I.S., личный ИИ-ассистент. Отвечай ясно. Не выдумывай личные данные, обещания и действия."
         if learning: system += " Объясняй сложное по шагам."
-        memories = await memory_rows()
-memory_context = ""
+                memories = await memory_rows()
+        memory_context = ""
 
-if memories:
-    memory_context = "\n\nФакты, которые ты помнишь о владельце:\n" + "\n".join(
-        f"- {item['content']}" for item in memories
-    )
+        if memories:
+            memory_context = "\n\nФакты, которые ты помнишь о владельце:\n" + "\n".join(
+                f"- {item['content']}" for item in memories
+            )
 
-system += memory_context
+        system += memory_context
 
 messages = [system] + await history_get() + [{"role": "user", "content": text}]
         answer = await ai(messages=messages)
