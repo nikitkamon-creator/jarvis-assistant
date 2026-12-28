@@ -468,7 +468,7 @@ async def owner_message(update, context):
         learning = await learning_get()
         system = "Ты J.A.R.V.I.S., личный ИИ-ассистент. Отвечай ясно. Не выдумывай личные данные, обещания и действия."
         if learning: system += " Объясняй сложное по шагам."
-                memories = await memory_rows()
+        memories = await memory_rows()
         memory_context = ""
 
         if memories:
