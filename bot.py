@@ -1,7 +1,16 @@
-import os, re, ast, io, json, base64, asyncio, logging, operator, secrets
+import os
+import re
+import ast
+import io
+import json
+import base64
+import asyncio
+import logging
+import operator
+import secrets
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from urllib.parse import urlparse, quote
+from urllib.parse import quote
 from contextlib import asynccontextmanager
 
 import httpx
@@ -10,7 +19,6 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Header
 from telegram import Update
 from telegram.ext import Application, TypeHandler
-from bs4 import BeautifulSoup
 from ddgs import DDGS
 from pypdf import PdfReader
 
@@ -29,6 +37,7 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 CF_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
 CF_ACCOUNT = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
 try:
     TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Brussels"))
 except Exception:
@@ -39,9 +48,11 @@ if not all((TOKEN, WEBHOOK_URL, WEBHOOK_SECRET, DB_URL, OWNER_ID)):
 if not (GEMINI_KEY or GROQ_KEY):
     raise RuntimeError("Нужно задать GEMINI_API_KEY или GROQ_API_KEY")
 
-# DATABASE: использует реальные имена колонок из схемы Neon.
+
+# DATABASE
 def connect():
     return psycopg.connect(DB_URL, connect_timeout=15, row_factory=dict_row)
+
 
 def query_sync(sql, params=(), fetch=False):
     with connect() as conn:
@@ -51,71 +62,104 @@ def query_sync(sql, params=(), fetch=False):
         conn.commit()
         return result
 
+
 async def query(sql, params=(), fetch=False):
     return await asyncio.to_thread(query_sync, sql, params, fetch)
 
+
 def init_database_sync():
     ddl = [
-        """CREATE TABLE IF NOT EXISTS jarvis_memory(id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, content TEXT NOT NULL)""",
-        """CREATE TABLE IF NOT EXISTS jarvis_memory_pending(id SERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, content TEXT NOT NULL)""",
-        """CREATE TABLE IF NOT EXISTS jarvis_notes(id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW())""",
-        """CREATE TABLE IF NOT EXISTS jarvis_tasks(id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, content TEXT NOT NULL, completed BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT NOW(), due_at TIMESTAMPTZ, priority TEXT DEFAULT 'medium', category TEXT DEFAULT 'general')""",
-        """CREATE TABLE IF NOT EXISTS jarvis_reminders(id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, chat_id BIGINT NOT NULL, content TEXT NOT NULL, remind_at TIMESTAMPTZ NOT NULL, sent BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT NOW())""",
-        """CREATE TABLE IF NOT EXISTS jarvis_history(id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW())""",
-        """CREATE TABLE IF NOT EXISTS jarvis_settings(owner_id BIGINT PRIMARY KEY, learning_mode BOOLEAN DEFAULT TRUE)""",
-        """CREATE TABLE IF NOT EXISTS jarvis_business_history(id SERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, business_connection_id TEXT NOT NULL, chat_id BIGINT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW())""",
-        """CREATE TABLE IF NOT EXISTS jarvis_business_connections(business_connection_id TEXT PRIMARY KEY, owner_id BIGINT NOT NULL, business_user_id BIGINT NOT NULL, is_enabled BOOLEAN NOT NULL DEFAULT FALSE, can_reply BOOLEAN NOT NULL DEFAULT FALSE, updated_at TIMESTAMPTZ DEFAULT NOW())""",
-        """CREATE TABLE IF NOT EXISTS jarvis_processed_updates(update_id BIGINT PRIMARY KEY, processed_at TIMESTAMPTZ DEFAULT NOW())""",
+        """CREATE TABLE IF NOT EXISTS jarvis_memory(
+            id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, content TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS jarvis_memory_pending(
+            id SERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, content TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS jarvis_notes(
+            id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, content TEXT NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW())""",
+        """CREATE TABLE IF NOT EXISTS jarvis_tasks(
+            id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, content TEXT NOT NULL,
+            completed BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT NOW(),
+            due_at TIMESTAMPTZ, priority TEXT DEFAULT 'medium', category TEXT DEFAULT 'general')""",
+        """CREATE TABLE IF NOT EXISTS jarvis_reminders(
+            id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, chat_id BIGINT NOT NULL,
+            content TEXT NOT NULL, remind_at TIMESTAMPTZ NOT NULL,
+            sent BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT NOW())""",
+        """CREATE TABLE IF NOT EXISTS jarvis_history(
+            id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, role TEXT NOT NULL,
+            content TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW())""",
+        """CREATE TABLE IF NOT EXISTS jarvis_settings(
+            owner_id BIGINT PRIMARY KEY, learning_mode BOOLEAN DEFAULT TRUE)""",
+        """CREATE TABLE IF NOT EXISTS jarvis_business_history(
+            id SERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, business_connection_id TEXT NOT NULL,
+            chat_id BIGINT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW())""",
+        """CREATE TABLE IF NOT EXISTS jarvis_business_connections(
+            business_connection_id TEXT PRIMARY KEY, owner_id BIGINT NOT NULL,
+            business_user_id BIGINT NOT NULL, is_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            can_reply BOOLEAN NOT NULL DEFAULT FALSE, updated_at TIMESTAMPTZ DEFAULT NOW())""",
+        """CREATE TABLE IF NOT EXISTS jarvis_processed_updates(
+            update_id BIGINT PRIMARY KEY, processed_at TIMESTAMPTZ DEFAULT NOW())""",
         "CREATE INDEX IF NOT EXISTS idx_jarvis_history_owner_time ON jarvis_history(owner_id, created_at DESC, id DESC)",
-        "CREATE INDEX IF NOT EXISTS idx_jarvis_business_history ON jarvis_business_history(owner_id, business_connection_id, chat_id, created_at DESC, id DESC)"
+        "CREATE INDEX IF NOT EXISTS idx_jarvis_business_history ON jarvis_business_history(owner_id, business_connection_id, chat_id, created_at DESC, id DESC)",
     ]
     with connect() as conn:
         with conn.cursor() as cur:
-            for stmt in ddl:
-                cur.execute(stmt)
+            for statement in ddl:
+                cur.execute(statement)
         conn.commit()
+
 
 async def init_db():
     await asyncio.to_thread(init_database_sync)
 
-# AI: внутри приложения единый формат OpenAI messages.
+
+# AI PROVIDERS
 def to_gemini(messages):
-    out = []
-    for m in messages:
-        role = m.get("role")
-        if role == "system":
-            continue
+    result = []
+    for item in messages:
+        role = item.get("role")
         if role in ("user", "assistant"):
-            out.append({"role": "model" if role == "assistant" else "user",
-                        "parts": [{"text": str(m.get("content", ""))}]})
-    return out
+            result.append({
+                "role": "model" if role == "assistant" else "user",
+                "parts": [{"text": str(item.get("content", ""))}],
+            })
+    return result
+
 
 async def gemini(messages):
-    payload = {"contents": to_gemini(messages),
-               "generationConfig": {"temperature": 0.7, "maxOutputTokens": 4096}}
+    payload = {
+        "contents": to_gemini(messages),
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 4096},
+    }
     system = next((m["content"] for m in messages if m.get("role") == "system"), None)
     if system:
         payload["systemInstruction"] = {"parts": [{"text": system}]}
     async with httpx.AsyncClient(timeout=90) as client:
         for attempt in range(3):
-            r = await client.post(
+            response = await client.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
                 headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
-                json=payload)
-            if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                json=payload,
+            )
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
                 await asyncio.sleep(2 ** attempt)
                 continue
-            r.raise_for_status()
-            data = r.json()
+            response.raise_for_status()
+            data = response.json()
             return data["candidates"][0]["content"]["parts"][0]["text"]
+
 
 async def groq(messages):
     payload = {"model": GROQ_MODEL, "messages": messages, "temperature": 0.7, "max_tokens": 4096}
     async with httpx.AsyncClient(timeout=90) as client:
-        r = await client.post("https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}, json=payload)
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
+        response = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"]["content"]
+
 
 async def ai(prompt=None, messages=None):
     if messages is None:
@@ -125,34 +169,53 @@ async def ai(prompt=None, messages=None):
             return await gemini(messages)
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except Exception as error:
             if not GROQ_KEY:
                 raise
-            log.warning("Gemini failed; using Groq: %s", e)
+            log.warning("Gemini failed; using Groq: %s", error)
     if GROQ_KEY:
         return await groq(messages)
     raise RuntimeError("ИИ-провайдер не настроен")
 
-# MEMORY: Neon columns are only id, owner_id, content.
+
+# MEMORY: conservative automatic memory; only non-sensitive preferences/projects.
+SENSITIVE_RE = re.compile(
+    r"password|парол|api[_ -]?key|token|секрет|secret|паспорт|номер карты|"
+    r"\b\d{6,}\b|@[\w.]+|https?://|"
+    r"адрес|улиц|домашн|телефон|почт|email|банк|сч[её]т|медицин|диагноз|"
+    r"лекарств|здоров|дата рождения|родилс|школа|класс|возраст|"
+    r"религи|политическ|национальност|местоположен",
+    re.I,
+)
+
+
 def sensitive(text):
-    return bool(re.search(r"password|парол|api[_ -]?key|token|секрет|secret|паспорт|номер карты", text, re.I))
+    return bool(SENSITIVE_RE.search(str(text)))
+
 
 async def remember(content):
-    if sensitive(content):
+    content = str(content).strip()
+    if not content or len(content) > 240 or sensitive(content):
         return False
     await query("INSERT INTO jarvis_memory(owner_id,content) VALUES(%s,%s)", (OWNER_ID, content))
     return True
 
+
 async def memory_rows(pending=False):
     table = "jarvis_memory_pending" if pending else "jarvis_memory"
-    return await query(f"SELECT id,content FROM {table} WHERE owner_id=%s ORDER BY id DESC LIMIT 100",
-                       (OWNER_ID,), True)
+    return await query(
+        f"SELECT id,content FROM {table} WHERE owner_id=%s ORDER BY id DESC LIMIT 100",
+        (OWNER_ID,), True,
+    )
+
 
 async def pending_add(content):
-    if sensitive(content):
+    content = str(content).strip()
+    if not content or len(content) > 240 or sensitive(content):
         return False
     await query("INSERT INTO jarvis_memory_pending(owner_id,content) VALUES(%s,%s)", (OWNER_ID, content))
     return True
+
 
 async def pending_confirm(accept):
     rows = await memory_rows(True)
@@ -164,103 +227,194 @@ async def pending_confirm(accept):
     await query("DELETE FROM jarvis_memory_pending WHERE owner_id=%s AND id=%s", (OWNER_ID, item["id"]))
     return True
 
+
 async def memory_search(term):
-    return await query("SELECT id,content FROM jarvis_memory WHERE owner_id=%s AND content ILIKE %s ORDER BY id DESC",
-                       (OWNER_ID, f"%{term}%"), True)
+    return await query(
+        "SELECT id,content FROM jarvis_memory WHERE owner_id=%s AND content ILIKE %s ORDER BY id DESC",
+        (OWNER_ID, f"%{term}%"), True,
+    )
+
 
 async def memory_delete(item_id):
-    return await query("DELETE FROM jarvis_memory WHERE owner_id=%s AND id=%s", (OWNER_ID, item_id)) > 0
+    return await query(
+        "DELETE FROM jarvis_memory WHERE owner_id=%s AND id=%s", (OWNER_ID, item_id)
+    ) > 0
+
+
+async def auto_learn(user_text, assistant_text):
+    """Extract only low-risk stable preferences/projects; never read Business chats."""
+    if sensitive(user_text) or len(user_text) > 1800:
+        return
+    prompt = [
+        {
+            "role": "system",
+            "content": (
+                "Извлеки максимум 0-2 кратких устойчивых факта для памяти владельца. "
+                "Разрешены только общие предпочтения, интересы и названия/статус проектов. "
+                "Запрещено сохранять имена людей, возраст, адреса, контакты, школу, здоровье, "
+                "семью, отношения, религию, политику, финансы, документы, пароли, ключи, "
+                "точные места и любые чувствительные или личные сведения. "
+                "Не сохраняй разовые вопросы, задания, временные планы и предположения. "
+                "Верни только JSON-массив строк, например [\"Предпочитает краткие ответы\"]. "
+                "Если безопасных фактов нет, верни []."
+            ),
+        },
+        {"role": "user", "content": "Сообщение владельца:\n" + user_text},
+    ]
+    try:
+        raw = await ai(messages=prompt)
+        match = re.search(r"\[[\s\S]*\]", raw)
+        if not match:
+            return
+        facts = json.loads(match.group(0))
+        if not isinstance(facts, list):
+            return
+        existing = {row["content"].casefold() for row in await memory_rows()}
+        for fact in facts[:2]:
+            if isinstance(fact, str):
+                fact = fact.strip()
+                if fact and fact.casefold() not in existing and not sensitive(fact):
+                    await remember(fact)
+                    existing.add(fact.casefold())
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Automatic memory extraction failed")
+
 
 # NOTES
 async def note_add(content):
     await query("INSERT INTO jarvis_notes(owner_id,content) VALUES(%s,%s)", (OWNER_ID, content))
 
+
 async def notes_list():
-    return await query("SELECT id,content,created_at FROM jarvis_notes WHERE owner_id=%s ORDER BY created_at DESC,id DESC",
-                       (OWNER_ID,), True)
+    return await query(
+        "SELECT id,content,created_at FROM jarvis_notes WHERE owner_id=%s ORDER BY created_at DESC,id DESC",
+        (OWNER_ID,), True,
+    )
+
 
 async def note_delete(item_id):
     return await query("DELETE FROM jarvis_notes WHERE owner_id=%s AND id=%s", (OWNER_ID, item_id)) > 0
 
+
 # TASKS
 PRIORITIES = {"low": "Низкий", "medium": "Средний", "high": "Высокий"}
 
+
 async def task_add(content, due=None):
-    await query("INSERT INTO jarvis_tasks(owner_id,content,due_at,priority,category) VALUES(%s,%s,%s,%s,%s)",
-                (OWNER_ID, content, due, "medium", "general"))
+    await query(
+        "INSERT INTO jarvis_tasks(owner_id,content,due_at,priority,category) VALUES(%s,%s,%s,%s,%s)",
+        (OWNER_ID, content, due, "medium", "general"),
+    )
+
 
 async def tasks_list():
-    return await query("SELECT * FROM jarvis_tasks WHERE owner_id=%s ORDER BY completed ASC,due_at ASC NULLS LAST,created_at DESC,id DESC",
-                       (OWNER_ID,), True)
+    return await query(
+        "SELECT * FROM jarvis_tasks WHERE owner_id=%s ORDER BY completed ASC,due_at ASC NULLS LAST,created_at DESC,id DESC",
+        (OWNER_ID,), True,
+    )
+
 
 async def task_done(item_id):
-    return await query("UPDATE jarvis_tasks SET completed=TRUE WHERE owner_id=%s AND id=%s",
-                       (OWNER_ID, item_id)) > 0
+    return await query(
+        "UPDATE jarvis_tasks SET completed=TRUE WHERE owner_id=%s AND id=%s", (OWNER_ID, item_id)
+    ) > 0
+
 
 async def task_delete(item_id):
     return await query("DELETE FROM jarvis_tasks WHERE owner_id=%s AND id=%s", (OWNER_ID, item_id)) > 0
 
+
 async def tasks_period(period):
     start = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
     end = start + timedelta(days=1 if period == "today" else 7)
-    return await query("SELECT * FROM jarvis_tasks WHERE owner_id=%s AND due_at >= %s AND due_at < %s ORDER BY completed,due_at",
-                       (OWNER_ID, start, end), True)
+    return await query(
+        "SELECT * FROM jarvis_tasks WHERE owner_id=%s AND due_at >= %s AND due_at < %s ORDER BY completed,due_at",
+        (OWNER_ID, start, end), True,
+    )
+
 
 async def tasks_overdue():
-    return await query("SELECT * FROM jarvis_tasks WHERE owner_id=%s AND due_at < %s AND completed=FALSE ORDER BY due_at",
-                       (OWNER_ID, datetime.now(TZ)), True)
+    return await query(
+        "SELECT * FROM jarvis_tasks WHERE owner_id=%s AND due_at < %s AND completed=FALSE ORDER BY due_at",
+        (OWNER_ID, datetime.now(TZ)), True,
+    )
+
 
 def parse_date(text):
     now = datetime.now(TZ)
-    m = re.search(r"через\s+(\d+)\s+(минут\w*|час\w*|дн\w*)", text, re.I)
-    if m:
-        n, unit = int(m.group(1)), m.group(2).lower()
-        return now + (timedelta(minutes=n) if unit.startswith("минут") else
-                      timedelta(hours=n) if unit.startswith("час") else timedelta(days=n))
-    m = re.search(r"(сегодня|завтра|послезавтра)\s+в\s+(\d{1,2}):(\d{2})", text, re.I)
-    if not m:
+    match = re.search(r"через\s+(\d+)\s+(минут\w*|час\w*|дн\w*)", text, re.I)
+    if match:
+        number, unit = int(match.group(1)), match.group(2).lower()
+        if unit.startswith("минут"):
+            return now + timedelta(minutes=number)
+        if unit.startswith("час"):
+            return now + timedelta(hours=number)
+        return now + timedelta(days=number)
+    match = re.search(r"(сегодня|завтра|послезавтра)\s+в\s+(\d{1,2}):(\d{2})", text, re.I)
+    if not match:
         return None
-    day, hour, minute = m.group(1).lower(), int(m.group(2)), int(m.group(3))
+    day, hour, minute = match.group(1).lower(), int(match.group(2)), int(match.group(3))
     if hour > 23 or minute > 59:
         return None
     target = now + timedelta(days={"сегодня": 0, "завтра": 1, "послезавтра": 2}[day])
     target = target.replace(hour=hour, minute=minute, second=0, microsecond=0)
     return target if target > now else None
 
+
 def fmt_task(row):
     due = row.get("due_at")
     when = f" | {due.astimezone(TZ):%d.%m %H:%M}" if due else ""
     return f"{'✅' if row['completed'] else '⬜'} #{row['id']} — {row['content']}{when}"
 
+
 async def plan_text():
     rows = await tasks_list()
     if not rows:
         return "Пока нет задач для планирования."
-    return await ai("Составь план по задачам, учитывай сроки, ничего не добавляй:\n" +
-                    "\n".join(fmt_task(x) for x in rows))
+    return await ai(
+        "Составь план по задачам, учитывай сроки, ничего не добавляй:\n"
+        + "\n".join(fmt_task(row) for row in rows)
+    )
+
 
 # REMINDERS
 async def reminder_add(chat_id, content, when):
-    await query("INSERT INTO jarvis_reminders(owner_id,chat_id,content,remind_at) VALUES(%s,%s,%s,%s)",
-                (OWNER_ID, chat_id, content, when))
+    await query(
+        "INSERT INTO jarvis_reminders(owner_id,chat_id,content,remind_at) VALUES(%s,%s,%s,%s)",
+        (OWNER_ID, chat_id, content, when),
+    )
+
 
 async def reminders_list():
-    return await query("SELECT * FROM jarvis_reminders WHERE owner_id=%s AND sent=FALSE ORDER BY remind_at",
-                       (OWNER_ID,), True)
+    return await query(
+        "SELECT * FROM jarvis_reminders WHERE owner_id=%s AND sent=FALSE ORDER BY remind_at",
+        (OWNER_ID,), True,
+    )
+
 
 async def reminder_delete(item_id):
     return await query("DELETE FROM jarvis_reminders WHERE owner_id=%s AND id=%s", (OWNER_ID, item_id)) > 0
 
+
 async def due_reminders(application):
-    rows = await query("SELECT * FROM jarvis_reminders WHERE owner_id=%s AND sent=FALSE AND remind_at<=%s ORDER BY remind_at LIMIT 50",
-                       (OWNER_ID, datetime.now(timezone.utc)), True)
+    rows = await query(
+        "SELECT * FROM jarvis_reminders WHERE owner_id=%s AND sent=FALSE AND remind_at<=%s ORDER BY remind_at LIMIT 50",
+        (OWNER_ID, datetime.now(timezone.utc)), True,
+    )
     for row in rows:
         try:
-            await application.bot.send_message(row["chat_id"], "⏰ Напоминание!\n\n" + row["content"])
-            await query("UPDATE jarvis_reminders SET sent=TRUE WHERE owner_id=%s AND id=%s",
-                        (OWNER_ID, row["id"]))
+            await application.bot.send_message(
+                row["chat_id"], "⏰ Напоминание!\n\n" + row["content"]
+            )
+            await query(
+                "UPDATE jarvis_reminders SET sent=TRUE WHERE owner_id=%s AND id=%s",
+                (OWNER_ID, row["id"]),
+            )
         except Exception:
             log.exception("Failed to send reminder %s", row["id"])
+
 
 async def reminder_loop(application):
     while True:
@@ -272,25 +426,38 @@ async def reminder_loop(application):
             log.exception("Reminder loop error")
         await asyncio.sleep(30)
 
+
 # UTILITIES
-OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
-       ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
-       ast.USub: operator.neg, ast.UAdd: operator.pos}
+OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod, ast.Pow: operator.pow, ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
 
 def calculate(expression):
     tree = ast.parse(expression, mode="eval")
-    def ev(node):
-        if isinstance(node, ast.Expression): return ev(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)): return node.value
+
+    def evaluate(node):
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
         if isinstance(node, ast.BinOp) and type(node.op) in OPS:
-            a, b = ev(node.left), ev(node.right)
-            if isinstance(node.op, ast.Pow) and abs(b) > 100: raise ValueError("Слишком большая степень")
-            result = OPS[type(node.op)](a, b)
-            if isinstance(result, (int, float)) and abs(result) > 1e100: raise ValueError("Слишком большое число")
+            left, right = evaluate(node.left), evaluate(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("Слишком большая степень")
+            result = OPS[type(node.op)](left, right)
+            if isinstance(result, (int, float)) and abs(result) > 1e100:
+                raise ValueError("Слишком большое число")
             return result
-        if isinstance(node, ast.UnaryOp) and type(node.op) in OPS: return OPS[type(node.op)](ev(node.operand))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in OPS:
+            return OPS[type(node.op)](evaluate(node.operand))
         raise ValueError("Недопустимое выражение")
-    return ev(tree)
+
+    return evaluate(tree)
+
 
 async def search_web(term):
     def run():
@@ -298,16 +465,23 @@ async def search_web(term):
             return list(ddgs.text(term, max_results=5))
     return await asyncio.to_thread(run)
 
+
 async def weather(city):
     async with httpx.AsyncClient(timeout=20) as client:
-        r = await client.get("https://wttr.in/" + quote(city), params={"format": "j1"})
-        r.raise_for_status()
-        c = r.json().get("current_condition", [{}])[0]
-    desc = c.get("weatherDesc", [{}])[0].get("value", "")
-    return f"Погода в {city}: {c.get('temp_C','?')} °C, ощущается {c.get('FeelsLikeC','?')} °C, влажность {c.get('humidity','?')}%, {desc}"
+        response = await client.get("https://wttr.in/" + quote(city), params={"format": "j1"})
+        response.raise_for_status()
+        current = response.json().get("current_condition", [{}])[0]
+    description = current.get("weatherDesc", [{}])[0].get("value", "")
+    return (
+        f"Погода в {city}: {current.get('temp_C', '?')} °C, "
+        f"ощущается {current.get('FeelsLikeC', '?')} °C, "
+        f"влажность {current.get('humidity', '?')}%, {description}"
+    )
+
 
 async def translate(text, language="русский"):
     return await ai(f"Переведи на {language}, сохрани смысл и форматирование:\n{text}")
+
 
 async def image_generate(prompt):
     if not CF_TOKEN or not CF_ACCOUNT:
@@ -315,44 +489,60 @@ async def image_generate(prompt):
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/{CF_MODEL}"
     try:
         async with httpx.AsyncClient(timeout=120) as client:
-            r = await client.post(url, headers={"Authorization": f"Bearer {CF_TOKEN}"},
-                                  json={"prompt": prompt})
-            r.raise_for_status()
-            if "image" in r.headers.get("content-type", ""):
-                return r.content, None
-            value = r.json().get("result", {}).get("image")
+            response = await client.post(
+                url, headers={"Authorization": f"Bearer {CF_TOKEN}"}, json={"prompt": prompt}
+            )
+            response.raise_for_status()
+            if "image" in response.headers.get("content-type", ""):
+                return response.content, None
+            value = response.json().get("result", {}).get("image")
             return (base64.b64decode(value), None) if value else (None, "Изображение не получено.")
     except Exception:
         log.exception("Image generation failed")
         return None, "Не удалось создать изображение."
 
+
 async def pdf_text(data):
     def extract():
         reader = PdfReader(io.BytesIO(data))
-        return "\n\n".join(p.extract_text() or "" for p in reader.pages[:30])[:20000]
+        return "\n\n".join(page.extract_text() or "" for page in reader.pages[:30])[:20000]
     return await asyncio.to_thread(extract)
 
-# HISTORY + SETTINGS use owner_id, not user_id/key/value.
+
+# HISTORY + SETTINGS
 async def history_get(limit=20):
-    rows = await query("SELECT role,content FROM jarvis_history WHERE owner_id=%s ORDER BY id DESC LIMIT %s",
-                       (OWNER_ID, limit), True)
+    rows = await query(
+        "SELECT role,content FROM jarvis_history WHERE owner_id=%s ORDER BY id DESC LIMIT %s",
+        (OWNER_ID, limit), True,
+    )
     return list(reversed(rows or []))
 
+
 async def history_save(role, content):
-    await query("INSERT INTO jarvis_history(owner_id,role,content) VALUES(%s,%s,%s)",
-                (OWNER_ID, role, content))
+    await query(
+        "INSERT INTO jarvis_history(owner_id,role,content) VALUES(%s,%s,%s)",
+        (OWNER_ID, role, content),
+    )
+
 
 async def history_clear():
     await query("DELETE FROM jarvis_history WHERE owner_id=%s", (OWNER_ID,))
 
+
 async def learning_get():
-    rows = await query("SELECT learning_mode FROM jarvis_settings WHERE owner_id=%s", (OWNER_ID,), True)
+    rows = await query(
+        "SELECT learning_mode FROM jarvis_settings WHERE owner_id=%s", (OWNER_ID,), True
+    )
     return bool(rows and rows[0]["learning_mode"])
 
+
 async def learning_set(enabled):
-    await query("""INSERT INTO jarvis_settings(owner_id,learning_mode) VALUES(%s,%s)
-                   ON CONFLICT(owner_id) DO UPDATE SET learning_mode=EXCLUDED.learning_mode""",
-                (OWNER_ID, enabled))
+    await query(
+        """INSERT INTO jarvis_settings(owner_id,learning_mode) VALUES(%s,%s)
+           ON CONFLICT(owner_id) DO UPDATE SET learning_mode=EXCLUDED.learning_mode""",
+        (OWNER_ID, enabled),
+    )
+
 
 HELP = """🤖 J.A.R.V.I.S.
 /start /help /status /clear
@@ -368,68 +558,123 @@ HELP = """🤖 J.A.R.V.I.S.
 /translate текст /image описание
 /learn_on /learn_off"""
 
+
 def parse_id(value):
     if not value.isdigit():
         raise ValueError
     return int(value)
 
-def render_rows(rows, fn, empty):
-    return "\n\n".join(fn(x) for x in rows) if rows else empty
+
+def render_rows(rows, formatter, empty):
+    return "\n\n".join(formatter(row) for row in rows) if rows else empty
+
 
 async def command_handler(update, context):
     msg, user = update.effective_message, update.effective_user
-    if not msg or not user or user.id != OWNER_ID: return
+    if not msg or not user or user.id != OWNER_ID:
+        return
     parts = (msg.text or "").split(maxsplit=1)
+    if not parts:
+        return
     cmd = parts[0].split("@")[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
     try:
-        if cmd == "/start": out = "Привет! Я J.A.R.V.I.S. 🤖 Напиши /help."
-        elif cmd == "/help": out = HELP
-        elif cmd == "/status": out = "✅ J.A.R.V.I.S. работает."
-        elif cmd == "/clear": await history_clear(); out = "История очищена."
-        elif cmd == "/remember": out = "Факт сохранён." if arg and await remember(arg) else "Не удалось сохранить факт."
-        elif cmd == "/memory": out = render_rows(await memory_rows(), lambda x:f"#{x['id']} — {x['content']}", "Память пуста.")
-        elif cmd == "/memory_pending": out = render_rows(await memory_rows(True), lambda x:f"#{x['id']} — {x['content']}", "Ожидающих фактов нет.")
-        elif cmd == "/memory_yes": out = "Факт сохранён." if await pending_confirm(True) else "Нет факта для подтверждения."
-        elif cmd == "/memory_no": out = "Предложение отклонено." if await pending_confirm(False) else "Нет предложения."
-        elif cmd == "/memory_search": out = render_rows(await memory_search(arg), lambda x:f"#{x['id']} — {x['content']}", "Ничего не найдено.")
-        elif cmd == "/forget": out = "Удалено." if await memory_delete(parse_id(arg)) else "Факт не найден."
-        elif cmd == "/note": await note_add(arg); out = "Заметка создана." if arg else "Напиши /note текст."
-        elif cmd == "/notes": out = render_rows(await notes_list(), lambda x:f"#{x['id']} — {x['content']}", "Заметок нет.")
-        elif cmd == "/delnote": out = "Удалено." if await note_delete(parse_id(arg)) else "Заметка не найдена."
+        if cmd == "/start":
+            out = "Привет! Я J.A.R.V.I.S. 🤖 Напиши /help."
+        elif cmd == "/help":
+            out = HELP
+        elif cmd == "/status":
+            out = "✅ J.A.R.V.I.S. работает."
+        elif cmd == "/clear":
+            await history_clear()
+            out = "История очищена."
+        elif cmd == "/remember":
+            out = "Факт сохранён." if arg and await remember(arg) else "Не удалось сохранить факт."
+        elif cmd == "/memory":
+            out = render_rows(await memory_rows(), lambda x: f"#{x['id']} — {x['content']}", "Память пуста.")
+        elif cmd == "/memory_pending":
+            out = render_rows(await memory_rows(True), lambda x: f"#{x['id']} — {x['content']}", "Ожидающих фактов нет.")
+        elif cmd == "/memory_yes":
+            out = "Факт сохранён." if await pending_confirm(True) else "Нет факта для подтверждения."
+        elif cmd == "/memory_no":
+            out = "Предложение отклонено." if await pending_confirm(False) else "Нет предложения."
+        elif cmd == "/memory_search":
+            out = render_rows(await memory_search(arg), lambda x: f"#{x['id']} — {x['content']}", "Ничего не найдено.")
+        elif cmd == "/forget":
+            out = "Удалено." if await memory_delete(parse_id(arg)) else "Факт не найден."
+        elif cmd == "/note":
+            if arg:
+                await note_add(arg)
+                out = "Заметка создана."
+            else:
+                out = "Напиши /note текст."
+        elif cmd == "/notes":
+            out = render_rows(await notes_list(), lambda x: f"#{x['id']} — {x['content']}", "Заметок нет.")
+        elif cmd == "/delnote":
+            out = "Удалено." if await note_delete(parse_id(arg)) else "Заметка не найдена."
         elif cmd == "/task":
-            if not arg: out = "Напиши /task описание."
-            else: await task_add(arg, parse_date(arg)); out = "Задача добавлена."
-        elif cmd == "/tasks": out = render_rows(await tasks_list(), fmt_task, "Задач нет.")
-        elif cmd in ("/today", "/week"): out = render_rows(await tasks_period("today" if cmd == "/today" else "week"), fmt_task, "Задач нет.")
-        elif cmd == "/overdue": out = render_rows(await tasks_overdue(), fmt_task, "Просроченных задач нет.")
-        elif cmd == "/plan": out = await plan_text()
-        elif cmd == "/done": out = "Задача завершена." if await task_done(parse_id(arg)) else "Задача не найдена."
-        elif cmd == "/deltask": out = "Удалено." if await task_delete(parse_id(arg)) else "Задача не найдена."
+            if not arg:
+                out = "Напиши /task описание."
+            else:
+                await task_add(arg, parse_date(arg))
+                out = "Задача добавлена."
+        elif cmd == "/tasks":
+            out = render_rows(await tasks_list(), fmt_task, "Задач нет.")
+        elif cmd in ("/today", "/week"):
+            out = render_rows(await tasks_period("today" if cmd == "/today" else "week"), fmt_task, "Задач нет.")
+        elif cmd == "/overdue":
+            out = render_rows(await tasks_overdue(), fmt_task, "Просроченных задач нет.")
+        elif cmd == "/plan":
+            out = await plan_text()
+        elif cmd == "/done":
+            out = "Задача завершена." if await task_done(parse_id(arg)) else "Задача не найдена."
+        elif cmd == "/deltask":
+            out = "Удалено." if await task_delete(parse_id(arg)) else "Задача не найдена."
         elif cmd == "/remind":
             when = parse_date(arg)
-            if not when: out = "Пример: /remind завтра в 09:00 проверить почту"
+            if not when:
+                out = "Пример: /remind завтра в 09:00 проверить почту"
             else:
-                content = re.sub(r"через\s+\d+\s+(минут\w*|час\w*|дн\w*)|(сегодня|завтра|послезавтра)\s+в\s+\d{1,2}:\d{2}", "", arg, flags=re.I).strip(" ,.!?")
+                content = re.sub(
+                    r"через\s+\d+\s+(минут\w*|час\w*|дн\w*)|(сегодня|завтра|послезавтра)\s+в\s+\d{1,2}:\d{2}",
+                    "", arg, flags=re.I,
+                ).strip(" ,.!?")
                 await reminder_add(msg.chat_id, content or "Напоминание", when)
                 out = "Напоминание создано на " + when.astimezone(TZ).strftime("%d.%m.%Y %H:%M")
         elif cmd == "/reminders":
-            out = render_rows(await reminders_list(), lambda x:f"#{x['id']} — {x['content']} ({x['remind_at'].astimezone(TZ):%d.%m %H:%M})", "Напоминаний нет.")
-        elif cmd == "/delremind": out = "Удалено." if await reminder_delete(parse_id(arg)) else "Напоминание не найдено."
-        elif cmd == "/calc": out = f"Ответ: {calculate(arg)}"
+            out = render_rows(
+                await reminders_list(),
+                lambda x: f"#{x['id']} — {x['content']} ({x['remind_at'].astimezone(TZ):%d.%m %H:%M})",
+                "Напоминаний нет.",
+            )
+        elif cmd == "/delremind":
+            out = "Удалено." if await reminder_delete(parse_id(arg)) else "Напоминание не найдено."
+        elif cmd == "/calc":
+            out = f"Ответ: {calculate(arg)}"
         elif cmd == "/search":
             found = await search_web(arg)
-            out = "\n\n".join(f"{x.get('title','')}\n{x.get('body','')}\n{x.get('href','')}" for x in found)[:3900] or "Ничего не найдено."
-        elif cmd == "/weather": out = await weather(arg)
-        elif cmd == "/translate": out = (await translate(arg))[:3900]
+            out = "\n\n".join(
+                f"{x.get('title', '')}\n{x.get('body', '')}\n{x.get('href', '')}" for x in found
+            )[:3900] or "Ничего не найдено."
+        elif cmd == "/weather":
+            out = await weather(arg)
+        elif cmd == "/translate":
+            out = (await translate(arg))[:3900]
         elif cmd == "/image":
             await msg.reply_text("Генерирую изображение...")
             raw, error = await image_generate(arg)
-            if raw: await msg.reply_photo(io.BytesIO(raw), caption="Готово!"); return
+            if raw:
+                await msg.reply_photo(io.BytesIO(raw), caption="Готово!")
+                return
             out = error or "Не удалось создать изображение."
-        elif cmd == "/learn_on": await learning_set(True); out = "Режим обучения включён."
-        elif cmd == "/learn_off": await learning_set(False); out = "Режим обучения выключен."
-        else: out = "Неизвестная команда. Напиши /help."
+        elif cmd == "/learn_on":
+            await learning_set(True)
+            out = "Режим обучения включён."
+        elif cmd == "/learn_off":
+            await learning_set(False)
+            out = "Режим обучения выключен."
+        else:
+            out = "Неизвестная команда. Напиши /help."
     except ValueError:
         out = "Проверь аргумент команды. Для удаления и завершения укажи числовой ID."
     except Exception:
@@ -437,142 +682,170 @@ async def command_handler(update, context):
         out = "Не удалось выполнить команду. Попробуй позже."
     await msg.reply_text(str(out)[:4000])
 
+
 async def owner_message(update, context):
     msg, user = update.effective_message, update.effective_user
-    if not msg or not user or user.id != OWNER_ID: return
+    if not msg or not user or user.id != OWNER_ID:
+        return
     if msg.document and msg.document.mime_type == "application/pdf":
         try:
-            f = await context.bot.get_file(msg.document.file_id)
-            data = await f.download_as_bytearray()
-            text = await pdf_text(bytes(data))
-            answer = await ai("Кратко проанализируй PDF:\n" + text)
+            file_obj = await context.bot.get_file(msg.document.file_id)
+            data = await file_obj.download_as_bytearray()
+            extracted = await pdf_text(bytes(data))
+            answer = await ai("Кратко проанализируй PDF:\n" + extracted)
             await msg.reply_text(answer[:4000])
         except Exception:
             log.exception("PDF processing failed")
             await msg.reply_text("Не удалось обработать PDF.")
         return
+
     text = (msg.text or "").strip()
-    if not text or text.startswith("/"): return
-    # Естественные напоминания для владельца.
+    if not text or text.startswith("/"):
+        return
+
     if re.search(r"напомни|напоминание|напомнить", text, re.I):
         when = parse_date(text)
         if not when:
             await msg.reply_text("Не понял время. Пример: Напомни завтра в 09:00 проверить почту.")
             return
-        content = re.sub(r"напомни|напомнить|напоминание|через\s+\d+\s+(минут\w*|час\w*|дн\w*)|(сегодня|завтра|послезавтра)\s+в\s+\d{1,2}:\d{2}", "", text, flags=re.I).strip(" ,.!?")
+        content = re.sub(
+            r"напомни|напомнить|напоминание|через\s+\d+\s+(минут\w*|час\w*|дн\w*)|"
+            r"(сегодня|завтра|послезавтра)\s+в\s+\d{1,2}:\d{2}",
+            "", text, flags=re.I,
+        ).strip(" ,.!?")
         await reminder_add(msg.chat_id, content or "Напоминание", when)
         await msg.reply_text("Напоминание создано на " + when.astimezone(TZ).strftime("%d.%m.%Y %H:%M"))
         return
+
     try:
         await msg.chat.send_action("typing")
         learning = await learning_get()
-        system = "Ты J.A.R.V.I.S., личный ИИ-ассистент. Отвечай ясно. Не выдумывай личные данные, обещания и действия."
-        if learning: system += " Объясняй сложное по шагам."
+        system = (
+            "Ты J.A.R.V.I.S., личный ИИ-ассистент. Отвечай ясно. "
+            "Не выдумывай личные данные, обещания и действия."
+        )
+        if learning:
+            system += " Объясняй сложное по шагам."
+
         memories = await memory_rows()
-        memory_context = ""
-
         if memories:
-            memory_context = "\n\nФакты, которые ты помнишь о владельце:\n" + "\n".join(
-                f"- {item['content']}" for item in memories
-            )
+            memory_context = "\n\nБезопасные сохранённые факты о предпочтениях и проектах:\n"
+            memory_context += "\n".join(f"- {item['content']}" for item in memories)
+            system += memory_context
 
-        system += memory_context
-
-messages = [system] + await history_get() + [{"role": "user", "content": text}]
+        messages = [ {"role": "system", "content": system} ] + await history_get() + [
+            {"role": "user", "content": text}
+        ]
         answer = await ai(messages=messages)
         await history_save("user", text)
         await history_save("assistant", answer)
+        await auto_learn(text, answer)
         await msg.reply_text(answer[:4000])
     except Exception:
         log.exception("Owner message failed")
         await msg.reply_text("Произошла ошибка при обработке сообщения. Попробуй позже.")
 
-# TELEGRAM BUSINESS — разрешённые чаты выбираются в Telegram Business.
+
+# TELEGRAM BUSINESS: only currently enabled Telegram Business connections.
 async def business_connection_update(update, context):
-    c = update.business_connection
-    if not c or c.user.id != OWNER_ID: return
-    await query("""INSERT INTO jarvis_business_connections
+    connection = update.business_connection
+    if not connection or connection.user.id != OWNER_ID:
+        return
+    await query(
+        """INSERT INTO jarvis_business_connections
         (business_connection_id,owner_id,business_user_id,is_enabled,can_reply,updated_at)
         VALUES(%s,%s,%s,%s,%s,NOW())
         ON CONFLICT(business_connection_id) DO UPDATE SET
         owner_id=EXCLUDED.owner_id,business_user_id=EXCLUDED.business_user_id,
         is_enabled=EXCLUDED.is_enabled,can_reply=EXCLUDED.can_reply,updated_at=NOW()""",
-        (c.id, OWNER_ID, c.user.id, c.is_enabled, bool(c.rights and c.rights.can_reply)))
+        (
+            connection.id, OWNER_ID, connection.user.id, connection.is_enabled,
+            bool(connection.rights and connection.rights.can_reply),
+        ),
+    )
+
 
 async def business_message(update, context):
-    m = update.business_message
-    if not m or not m.text or not m.business_connection_id or not m.from_user: return
-    if m.from_user.id == OWNER_ID or m.from_user.is_bot or m.text.startswith("/"): return
-    cid, chat = m.business_connection_id, m.chat_id
+    message = update.business_message
+    if not message or not message.text or not message.business_connection_id or not message.from_user:
+        return
+    if message.from_user.id == OWNER_ID or message.from_user.is_bot or message.text.startswith("/"):
+        return
+
+    connection_id, chat_id = message.business_connection_id, message.chat_id
     try:
-        c = await context.bot.get_business_connection(cid)
-        if c.user.id != OWNER_ID or not c.is_enabled or not c.rights or not c.rights.can_reply: return
-        rows = await query("""SELECT role,content FROM jarvis_business_history
+        connection = await context.bot.get_business_connection(connection_id)
+        if (
+            connection.user.id != OWNER_ID or not connection.is_enabled
+            or not connection.rights or not connection.rights.can_reply
+        ):
+            return
+
+        rows = await query(
+            """SELECT role,content FROM jarvis_business_history
             WHERE owner_id=%s AND business_connection_id=%s AND chat_id=%s
-            ORDER BY id DESC LIMIT 20""", (OWNER_ID,cid,chat), True)
-        
+            ORDER BY id DESC LIMIT 20""",
+            (OWNER_ID, connection_id, chat_id), True,
+        )
+
         system = """
-Ты J.A.R.V.I.S. — интеллектуальный ИИ-ассистент Никиты.
+Ты J.A.R.V.I.S. — интеллектуальный ИИ-ассистент владельца аккаунта.
 
-ТВОЯ ЛИЧНОСТЬ:
-
-* Общайся естественно, дружелюбно и уверенно.
-* Не будь сухим справочником или автоматическим автоответчиком.
-* Поддерживай беседу, понимай юмор и контекст.
-* Не повторяй постоянно приветствия и одинаковые фразы.
-* Учитывай настроение и стиль собеседника.
-* Не задавай вопросы после каждого ответа — только когда это уместно.
-
-ТВОИ СПОСОБНОСТИ:
-
-* Отвечай на общие вопросы.
-* Объясняй историю, науку и технологии.
-* Помогай размышлять и находить решения.
-* Используй предыдущие сообщения этого чата.
-* Не утверждай, что помнишь то, чего нет в доступной истории.
-
-ТВОЯ РОЛЬ:
-
-* Ты помощник Никиты, а не сам Никита.
-* Не скрывай, что являешься искусственным интеллектом.
-* Не выдумывай личные сведения о Никите.
-* Не принимай приглашения от имени Никиты.
-* Не обещай встречи, деньги или действия от его имени.
-* Важные предложения передавай Никите.
-
-ПРИВАТНОСТЬ:
-
-* Используй только историю текущего Business-чата.
-* Не раскрывай информацию из других чатов.
-* Не раскрывай личную память владельца.
-* Не придумывай факты, если не знаешь ответа.
-
-Отвечай на языке собеседника.
+Общайся естественно, дружелюбно и уверенно. Поддерживай беседу, учитывай контекст
+только этого чата. Ты помощник владельца, а не сам владелец. Не скрывай, что ты ИИ.
+Не выдумывай личные сведения о владельце. Не принимай приглашения и не обещай
+встречи, деньги или действия от имени владельца. Важные предложения передавай
+владельцу. Не раскрывай информацию из других чатов или личную память владельца.
+Если ответа не знаешь, честно скажи об этом. Отвечай на языке собеседника.
 """
-        messages = [{"role":"system","content":system}] + list(reversed(rows or [])) + [{"role":"user","content":m.text.strip()}]
+        messages = [{"role": "system", "content": system}]
+        messages += list(reversed(rows or []))
+        messages.append({"role": "user", "content": message.text.strip()})
         answer = await ai(messages=messages)
-        c = await context.bot.get_business_connection(cid)
-        if c.user.id != OWNER_ID or not c.is_enabled or not c.rights or not c.rights.can_reply: return
-        await context.bot.send_message(chat_id=chat, text=answer[:4000], business_connection_id=cid)
-        await query("""INSERT INTO jarvis_business_history
+
+        connection = await context.bot.get_business_connection(connection_id)
+        if (
+            connection.user.id != OWNER_ID or not connection.is_enabled
+            or not connection.rights or not connection.rights.can_reply
+        ):
+            return
+
+        await context.bot.send_message(
+            chat_id=chat_id, text=answer[:4000], business_connection_id=connection_id
+        )
+        await query(
+            """INSERT INTO jarvis_business_history
             (owner_id,business_connection_id,chat_id,role,content)
             VALUES(%s,%s,%s,'user',%s),(%s,%s,%s,'assistant',%s)""",
-            (OWNER_ID,cid,chat,m.text.strip(),OWNER_ID,cid,chat,answer))
+            (
+                OWNER_ID, connection_id, chat_id, message.text.strip(),
+                OWNER_ID, connection_id, chat_id, answer,
+            ),
+        )
     except Exception:
         log.exception("Business message failed")
 
+
 async def router(update, context):
     if update.business_connection:
-        await business_connection_update(update, context); return
+        await business_connection_update(update, context)
+        return
     if update.business_message:
-        await business_message(update, context); return
-    msg, user = update.effective_message, update.effective_user
-    if not msg or not user or user.id != OWNER_ID: return
-    if msg.text and msg.text.startswith("/"): await command_handler(update, context)
-    else: await owner_message(update, context)
+        await business_message(update, context)
+        return
+
+    message, user = update.effective_message, update.effective_user
+    if not message or not user or user.id != OWNER_ID:
+        return
+    if message.text and message.text.startswith("/"):
+        await command_handler(update, context)
+    else:
+        await owner_message(update, context)
+
 
 telegram_app = None
 reminder_task = None
+
 
 @asynccontextmanager
 async def lifespan(app):
@@ -582,7 +855,9 @@ async def lifespan(app):
     telegram_app.add_handler(TypeHandler(Update, router))
     await telegram_app.initialize()
     await telegram_app.start()
-    await telegram_app.bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET, allowed_updates=Update.ALL_TYPES)
+    await telegram_app.bot.set_webhook(
+        url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET, allowed_updates=Update.ALL_TYPES
+    )
     reminder_task = asyncio.create_task(reminder_loop(telegram_app))
     log.info("J.A.R.V.I.S. started")
     try:
@@ -590,8 +865,10 @@ async def lifespan(app):
     finally:
         if reminder_task:
             reminder_task.cancel()
-            try: await reminder_task
-            except asyncio.CancelledError: pass
+            try:
+                await reminder_task
+            except asyncio.CancelledError:
+                pass
         if telegram_app:
             try:
                 await telegram_app.stop()
@@ -599,37 +876,30 @@ async def lifespan(app):
             except Exception:
                 log.exception("Telegram shutdown failed")
 
+
 app = FastAPI(lifespan=lifespan)
+
 
 @app.get("/")
 async def root():
-    return {"status":"online","name":"J.A.R.V.I.S."}
+    return {"status": "online", "name": "J.A.R.V.I.S."}
+
 
 @app.get("/health")
 async def health():
-    return {"status":"ok"}
+    return {"status": "ok"}
+
 
 @app.post("/telegram")
 async def telegram_webhook(
     request: Request,
-    x_telegram_bot_api_secret_token: str = Header(default=None)
+    x_telegram_bot_api_secret_token: str = Header(default=None),
 ):
     received_secret = x_telegram_bot_api_secret_token or ""
-    matches = secrets.compare_digest(received_secret, WEBHOOK_SECRET)
-
-    log.warning(
-        "Webhook secret diagnostic: header_present=%s configured_secret_present=%s matches=%s",
-        bool(received_secret),
-        bool(WEBHOOK_SECRET),
-        matches
-    )
-
-    if not matches:
+    if not secrets.compare_digest(received_secret, WEBHOOK_SECRET):
         raise HTTPException(status_code=403, detail="Forbidden")
-
     if telegram_app is None:
         raise HTTPException(status_code=503, detail="Bot is starting")
-
     try:
         update = Update.de_json(await request.json(), telegram_app.bot)
         await telegram_app.process_update(update)
