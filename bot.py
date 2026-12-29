@@ -18,6 +18,8 @@ import psycopg
 from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Header
 from telegram import Update
+from telegram.error import NetworkError, RetryAfter
+from telegram.request import HTTPXRequest
 from telegram.ext import Application, TypeHandler
 from ddgs import DDGS
 from pypdf import PdfReader
@@ -781,6 +783,29 @@ async def owner_message(update, context):
         await msg.reply_text("Произошла ошибка при обработке сообщения. Попробуй позже.")
 
 
+# TELEGRAM API RESILIENCE
+async def telegram_retry(method, *args, **kwargs):
+    """Retry temporary Telegram/network failures without hiding permanent errors."""
+    for attempt in range(3):
+        try:
+            return await method(*args, **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except RetryAfter as error:
+            if attempt >= 2:
+                raise
+            delay = min(float(error.retry_after) + 0.5, 15.0)
+            log.warning("Telegram rate limit; retrying in %.1f seconds", delay)
+            await asyncio.sleep(delay)
+        except (NetworkError, httpx.TransportError, TimeoutError) as error:
+            if attempt >= 2:
+                raise
+            delay = 1.5 * (2 ** attempt)
+            log.warning("Temporary Telegram network error (%s); retry %s/3 in %.1fs",
+                        type(error).__name__, attempt + 1, delay)
+            await asyncio.sleep(delay)
+
+
 # TELEGRAM BUSINESS: only currently enabled Telegram Business connections.
 async def business_connection_update(update, context):
     connection = update.business_connection
@@ -809,7 +834,7 @@ async def business_message(update, context):
 
     connection_id, chat_id = message.business_connection_id, message.chat_id
     try:
-        connection = await context.bot.get_business_connection(connection_id)
+        connection = await telegram_retry(context.bot.get_business_connection, connection_id)
         if (
             connection.user.id != OWNER_ID or not connection.is_enabled
             or not connection.rights or not connection.rights.can_reply
@@ -875,14 +900,15 @@ async def business_message(update, context):
         if not answer:
             answer = "Не получилось подготовить ответ. Попробуйте сформулировать вопрос иначе."
 
-        connection = await context.bot.get_business_connection(connection_id)
+        connection = await telegram_retry(context.bot.get_business_connection, connection_id)
         if (
             connection.user.id != OWNER_ID or not connection.is_enabled
             or not connection.rights or not connection.rights.can_reply
         ):
             return
 
-        await context.bot.send_message(
+        await telegram_retry(
+            context.bot.send_message,
             chat_id=chat_id, text=answer[:4000], business_connection_id=connection_id
         )
         await query(
@@ -923,7 +949,19 @@ reminder_task = None
 async def lifespan(app):
     global telegram_app, reminder_task
     await init_db()
-    telegram_app = Application.builder().token(TOKEN).build()
+    telegram_request = HTTPXRequest(
+        connection_pool_size=20,
+        connect_timeout=30.0,
+        read_timeout=60.0,
+        write_timeout=30.0,
+        pool_timeout=30.0,
+    )
+    telegram_app = (
+        Application.builder()
+        .token(TOKEN)
+        .request(telegram_request)
+        .build()
+    )
     telegram_app.add_handler(TypeHandler(Update, router))
     await telegram_app.initialize()
     await telegram_app.start()
