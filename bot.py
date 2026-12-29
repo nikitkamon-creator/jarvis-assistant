@@ -841,21 +841,23 @@ async def business_message(update, context):
         ):
             return
 
-        rows = await query(
+        rows
+                rows = await query(
             """SELECT role,content FROM jarvis_business_history
-                test_found = any(
-        "Проведём тест памяти" in str(row.get("content", ""))
-        for row in (rows or [])
-    )
-
-    print(
-        f"[BUSINESS_MEMORY_DEBUG] "
-        f"loaded={len(rows or [])}, "
-        f"test_message_found={test_found}"
-    )
             WHERE owner_id=%s AND business_connection_id=%s AND chat_id=%s
             ORDER BY id DESC LIMIT 24""",
             (OWNER_ID, connection_id, chat_id), True,
+        )
+
+        test_found = any(
+            "Проведём тест памяти" in str(row.get("content", ""))
+            for row in (rows or [])
+        )
+
+        log.info(
+            "[BUSINESS_MEMORY_DEBUG] loaded=%s, test_message_found=%s",
+            len(rows or []),
+            test_found,
         )
 
         system = """
