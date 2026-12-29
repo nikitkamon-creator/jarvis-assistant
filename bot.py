@@ -841,7 +841,7 @@ async def business_message(update, context):
         ):
             return
 
-        rows
+        
                 rows = await query(
             """SELECT role,content FROM jarvis_business_history
             WHERE owner_id=%s AND business_connection_id=%s AND chat_id=%s
