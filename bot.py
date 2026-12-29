@@ -841,19 +841,19 @@ async def business_message(update, context):
         ):
             return
 
-        
-                rows = await query(
+        # Load the most recent messages for this exact Business chat.
+        rows = await query(
             """SELECT role,content FROM jarvis_business_history
             WHERE owner_id=%s AND business_connection_id=%s AND chat_id=%s
             ORDER BY id DESC LIMIT 24""",
             (OWNER_ID, connection_id, chat_id), True,
         )
 
+        # Temporary diagnostic log to verify whether the earlier test message is loaded.
         test_found = any(
             "Проведём тест памяти" in str(row.get("content", ""))
             for row in (rows or [])
         )
-
         log.info(
             "[BUSINESS_MEMORY_DEBUG] loaded=%s, test_message_found=%s",
             len(rows or []),
@@ -912,6 +912,7 @@ async def business_message(update, context):
         if not answer:
             answer = "Не получилось подготовить ответ. Попробуйте сформулировать вопрос иначе."
 
+        # Re-check permissions immediately before sending.
         connection = await telegram_retry(context.bot.get_business_connection, connection_id)
         if (
             connection.user.id != OWNER_ID or not connection.is_enabled
@@ -923,6 +924,7 @@ async def business_message(update, context):
             context.bot.send_message,
             chat_id=chat_id, text=answer[:4000], business_connection_id=connection_id
         )
+        # Save both sides only after Telegram confirms the reply was sent.
         await query(
             """INSERT INTO jarvis_business_history
             (owner_id,business_connection_id,chat_id,role,content)
@@ -932,6 +934,8 @@ async def business_message(update, context):
                 OWNER_ID, connection_id, chat_id, answer,
             ),
         )
+    except asyncio.CancelledError:
+        raise
     except Exception:
         log.exception("Business message failed")
 
